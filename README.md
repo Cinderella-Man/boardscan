@@ -37,6 +37,19 @@ sudo apt install gphoto2 python3-gphoto2 python3-serial python3-numpy python3-pi
                  hugin-tools enfuse
 ```
 
+Recommended for merging the focus stacks: [focus-stack](https://github.com/PetteriAimonen/focus-stack)
+(MIT). It isn't in Ubuntu's archive, so build it (OpenCV's development files are about
+260 MB to download):
+
+```bash
+sudo apt install libopencv-dev build-essential
+git clone https://github.com/PetteriAimonen/focus-stack && cd focus-stack
+make && sudo make install
+```
+
+`stack.py` uses it when it is on the PATH, and Hugin's `align_image_stack` with `enfuse`
+otherwise.
+
 Optional, for full-resolution output: [openflexure-stitching](https://gitlab.com/openflexure/openflexure-stitching)
 in a virtualenv. On Ubuntu 26.04 it also needed `python3-venv` and `libvips42t64` from apt.
 
@@ -218,6 +231,13 @@ overlapping photos works, because the content cancels. `vignette.py` fits that f
 the steps. Some remain, because the lamp stays put while the camera moves, so part of the
 shading changes from one position to the next.
 
+**focus-stack merges sharper than enfuse, and faster.** Merged from the same shots, the
+sample card came out sharper in 99 % of its 1 mm cells, by a median 1.21x (1.7x in the best
+tenth), and the softest tenth of the stitched image 1.8x sharper. Noise stayed the same, and
+there are no halos where tall parts meet the board. It took 12 s a stack against 45-50 s for
+`align_image_stack` plus `enfuse`. It needs about 5 GB of memory per 24 MP stack of 9-10
+shots, so `stack.py` lowers `--jobs` to what fits in free memory.
+
 **Colour fringes did not go away with a lateral-colour correction.** Hugin's `tca_correct`
 measured red 0.04% smaller and blue 0.07% larger than green, consistently across tiles.
 Applying that with `fulla` did not reduce the colour along edges; applying it inverted made
@@ -232,6 +252,7 @@ R, G and B as separate pages.
 
 ## Not done yet
 
+- Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
 - A `sweep` command that picks the focus height and stack offsets automatically.
 - `find` measures the outline along four lines through the start point; it could also
   trace the outline and skip grid positions that would show only bed.
