@@ -18,6 +18,7 @@ alarm and stops on any error. Ctrl-C sends a feed hold (`!`).
   grid_shoot.py plan  --dx 250 --dy -95         print the grid, no motion
   grid_shoot.py trace --dx 250 --dy -95         drive the outline slowly, no photos
   grid_shoot.py edge  --at X Y --dir x+         step from the bed toward the board, report its edge
+  grid_shoot.py find                            from anywhere over the board: find all four edges
   grid_shoot.py shoot --dx 250 --dy -95 --out DIR [--stack 0,0.75,1.5] [--only r07_c05,...]
 """
 import argparse, json, math, os, re, signal, sys, time
@@ -309,24 +310,34 @@ def cmd_trace(args):
     print("trace done, back at the start")
 
 
-def frame_contrast(cam):
-    """Std-dev and mean of the centre of a live-view frame (~1.5 mm square).
-    Board (black mask, white print, parts) scores ~60, the plain bed ~8."""
+def live_frame(cam):
+    """One fresh live-view frame as an RGB PIL image.
+
+    After a pause the camera hands out queued frames first: on a Canon 200D the first two
+    grabs after a move still showed the old position. So drop five, keep the sixth."""
     import io
-    from PIL import Image, ImageStat
+    from PIL import Image
     im, good = None, 0
-    for _ in range(8):                      # first frames can be stale or empty
+    for _ in range(12):
         try:
             cf = cam.cam.capture_preview()   # keep cf alive: the data points into it
             data = bytes(cf.get_data_and_size())
-            im = Image.open(io.BytesIO(data)).convert("L")
+            im = Image.open(io.BytesIO(data)).convert("RGB")
             good += 1
-            if good == 2:
+            if good == 6:
                 break
         except Exception:
             time.sleep(0.2)
     if im is None:
         raise RuntimeError("no usable live-view frame from the camera")
+    return im
+
+
+def frame_contrast(cam):
+    """Std-dev and mean of the centre of a live-view frame (~1.5 mm square).
+    Board (black mask, white print, parts) scores ~60, the plain bed ~8."""
+    from PIL import ImageStat
+    im = live_frame(cam).convert("L")
     w, h = im.size
     st = ImageStat.Stat(im.crop((w // 2 - 30, h // 2 - 30, w // 2 + 30, h // 2 + 30)))
     return st.stddev[0], st.mean[0]
@@ -362,6 +373,205 @@ def cmd_edge(args):
         print(f"no board found within {args.max} mm")
     finally:
         cam.close()
+
+
+# ---------------------------------------------------------------- finding the board
+BLOCK = 4          # classify the live-view frame in 4x4-pixel blocks
+
+
+def bed_mask(im, lum_min=85, sat_max=0.11, tex_max=3.0):
+    """Blocks that look like a bare aluminium bed: bright enough, grey (unsaturated) and
+    smooth (the bed is plain and also out of focus, below the board). Solder mask is dark
+    and slightly tinted, gold and copper are saturated, print and parts are full of edges.
+    Measured in Canon 200D live view: bed (even in the lens's shadow) lum 103-130 or more,
+    sat 5-10 %, texture 0-2; black solder mask median lum 57, sat 12 %, texture 5.
+    White labels and thick print can pass too; cmd_find confirms candidates by looking
+    past them."""
+    import numpy as np
+    from PIL import ImageFilter
+    g = im.convert("L")
+    a = np.asarray(im, np.float32)
+    lum = np.asarray(g, np.float32)
+    tex = np.abs(lum - np.asarray(g.filter(ImageFilter.GaussianBlur(2)), np.float32))
+    sat = (a.max(2) - a.min(2)) / (a.max(2) + 1)
+
+    def blocks(x):
+        h, w = x.shape[0] // BLOCK * BLOCK, x.shape[1] // BLOCK * BLOCK
+        return x[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).mean((1, 3))
+    m = (blocks(lum) > lum_min) & (blocks(sat) < sat_max) & (blocks(tex) < tex_max)
+    # opening: erode then dilate, so thin bright print can't pass as bed
+    for op in (np.logical_and, np.logical_or):
+        out = m.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                out = op(out, np.roll(np.roll(m, dy, 0), dx, 1))
+        m = out
+    return m
+
+
+def label_regions(mask):
+    """4-connected components of a boolean array (small arrays; no scipy needed)."""
+    import numpy as np
+    lab = np.zeros(mask.shape, np.int32)
+    n = 0
+    h, w = mask.shape
+    for y0, x0 in zip(*np.nonzero(mask)):
+        if lab[y0, x0]:
+            continue
+        n += 1
+        stack = [(y0, x0)]
+        lab[y0, x0] = n
+        while stack:
+            y, x = stack.pop()
+            for yy, xx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= yy < h and 0 <= xx < w and mask[yy, xx] and not lab[yy, xx]:
+                    lab[yy, xx] = n
+                    stack.append((yy, xx))
+    return lab
+
+
+def frame_geometry(im, M, calib_width, axis, sign):
+    """Bed mask of a live-view frame plus, per block, its distance `s` towards the far side
+    of the walk and `t` across it (in blocks), and the blocks-per-mm along the walk."""
+    import numpy as np
+    m = bed_mask(im)
+    h, w = m.shape
+    scale = im.width / calib_width / BLOCK                 # calibration px -> mask blocks
+    col = 0 if axis == "x" else 1
+    v = -sign * np.array([M[0][col], M[1][col]]) * scale   # image direction of "further on"
+    px_per_mm = float(np.linalg.norm(v))
+    u = v / px_per_mm
+    yy, xx = np.mgrid[0:h, 0:w]
+    s = (xx - w / 2) * u[0] + (yy - h / 2) * u[1]
+    t = -(xx - w / 2) * u[1] + (yy - h / 2) * u[0]
+    return m, s, t, px_per_mm
+
+
+def bed_beyond(im, M, calib_width, axis, sign, offset_mm, gap_mm=1.0):
+    """Fraction of the frame beyond `offset_mm` (+ a small gap) that looks like bed."""
+    m, s, _, px_per_mm = frame_geometry(im, M, calib_width, axis, sign)
+    region = s > (offset_mm + gap_mm) * px_per_mm
+    return float(m[region].mean()) if region.any() else 0.0
+
+
+def edge_in_frame(im, M, calib_width, axis, sign, strips=8):
+    """Where the board ends in this frame, walking along `axis` (x/y) in direction `sign`.
+
+    The bed is the large silver region touching the frame border on the side being walked
+    towards; silver patches inside the board (labels, holes, print) aren't connected to it.
+    The edge is measured in `strips` bands across the frame, each needing board before the
+    edge, and a robust (Theil-Sen) line through them gives offset and angle.
+    Returns (offset_mm from the frame centre along the walk, angle_deg) or None."""
+    import numpy as np
+    m, s, t, px_per_mm = frame_geometry(im, M, calib_width, axis, sign)
+    lab = label_regions(m)
+    far = s > s.max() - 2
+    keep = [k for k in set(lab[far & (lab > 0)].tolist()) if (lab == k).sum() > 0.01 * m.size]
+    bed = np.isin(lab, keep)
+    if not bed.any():
+        return None
+    pts = []
+    cuts = np.linspace(t.min(), t.max(), strips + 1)
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        sel = (t >= a) & (t < b)
+        if (bed & sel).sum() < 10:
+            continue
+        e = np.percentile(s[bed & sel], 2)
+        near = sel & (s < e)
+        if near.sum() and (~bed[near]).mean() >= 0.5:      # board before the edge
+            pts.append(((a + b) / 2, e))
+    if not pts:
+        return None
+    pts = np.array(pts)
+    if len(pts) >= 3:
+        slopes = [(pts[j, 1] - pts[i, 1]) / (pts[j, 0] - pts[i, 0])
+                  for i in range(len(pts)) for j in range(i + 1, len(pts))]
+        k = float(np.median(slopes))
+        c = float(np.median(pts[:, 1] - k * pts[:, 0]))
+    else:
+        k, c = 0.0, float(np.median(pts[:, 1]))
+    return c / px_per_mm, math.degrees(math.atan(k))
+
+
+def cmd_find(args):
+    """Walk out from the current position in +X, -X, +Y and -Y until the bed appears,
+    measure each edge, then print the outline and the grid that covers it.
+
+    A candidate edge is confirmed before it counts: the camera moves so the candidate sits a
+    quarter frame behind the centre, and most of the frame beyond it must be bed. A white
+    label or a thick printed logo has board again behind it, so it is rejected and the walk
+    goes on."""
+    calib = json.load(open(args.calib))
+    M, size = calib["px_per_mm"], calib.get("image_size", [6000, 4000])
+    fx, fy = fov_mm(M, size)
+    g = Grbl(args.port)
+    x0, y0, _ = g.ready()
+    cam = Camera()
+    found = {}
+    try:
+        cam.live_view(True)
+        frame = live_frame(cam)
+        for axis, sign in (("x", 1), ("x", -1), ("y", 1), ("y", -1)):
+            name = f"{axis}{'+' if sign > 0 else '-'}"
+            fov = fx if axis == "x" else fy
+            step = args.step * fov / 2                             # stays within half a frame
+            x, y, travelled = x0, y0, 0.0
+
+            def advance(d):
+                nonlocal x, y, travelled
+                travelled += abs(d)
+                if axis == "x":
+                    x += sign * d
+                else:
+                    y += sign * d
+                g.move_xy(x, y, feed=args.feed)
+                time.sleep(args.settle)
+
+            g.move_xy(x, y, feed=args.feed)
+            time.sleep(args.settle)
+            while travelled < args.max:
+                hit = edge_in_frame(live_frame(cam), M, size[0], axis, sign)
+                if not hit or abs(hit[1]) > 5:
+                    advance(step)
+                    continue
+                pos = x if axis == "x" else y
+                candidate = pos + sign * hit[0]
+                back = fov / 4                                     # candidate a quarter frame behind
+                advance(hit[0] + back)
+                frame = live_frame(cam)
+                frac = bed_beyond(frame, M, size[0], axis, sign, -back)
+                if frac < args.confirm:
+                    print(f"{name}: silver at {axis.upper()}{candidate:.1f} isn't the bed "
+                          f"(only {frac:.0%} bed beyond it), walking on", flush=True)
+                    continue
+                again = edge_in_frame(frame, M, size[0], axis, sign)
+                pos = x if axis == "x" else y
+                edge = pos + sign * (again[0] if again and abs(again[1]) <= 5 else -back)
+                angle = again[1] if again and abs(again[1]) <= 5 else hit[1]
+                found[name] = {"edge": edge, "angle": angle, "at": [x, y], "bed_beyond": frac}
+                print(f"{name}: edge at {axis.upper()}{edge:.2f} (angle {angle:+.1f} deg, "
+                      f"{frac:.0%} bed beyond it, seen from X{x:.1f} Y{y:.1f})", flush=True)
+                break
+            else:
+                print(f"{name}: no edge within {args.max:.0f} mm", flush=True)
+        g.move_xy(x0, y0, feed=args.feed)
+    finally:
+        cam.close()
+    if len(found) < 4:
+        sys.exit("Not all four edges found; nothing planned.")
+    x_lo, x_hi = found["x-"]["edge"], found["x+"]["edge"]
+    y_lo, y_hi = found["y-"]["edge"], found["y+"]["edge"]
+    print(f"\nboard: X {x_lo:.2f} .. {x_hi:.2f} ({x_hi - x_lo:.1f} mm), "
+          f"Y {y_lo:.2f} .. {y_hi:.2f} ({y_hi - y_lo:.1f} mm)")
+    # tile centres sit far enough inside the edges that the photos reach `margin` beyond them
+    ix, iy = fx / 2 - args.margin, fy / 2 - args.margin
+    sx, sy = x_lo + ix, y_lo + iy
+    dx, dy = max(0.0, (x_hi - x_lo) - 2 * ix), max(0.0, (y_hi - y_lo) - 2 * iy)
+    json.dump({"edges": found, "start": [sx, sy], "dx": dx, "dy": dy}, open(args.save, "w"), indent=1)
+    grid = f"--start {sx:.2f} {sy:.2f} --dx {dx:.2f} --dy {dy:.2f}"
+    print(f"grid covering it with {args.margin:g} mm to spare (saved to {args.save}):\n"
+          f"  grid_shoot.py plan  {grid}\n  grid_shoot.py trace {grid}\n"
+          f"  grid_shoot.py shoot {grid} --out DIR ...")
 
 
 def cmd_shoot(args):
@@ -457,6 +667,16 @@ def main():
     e.add_argument("--max", type=float, default=150.0, help="give up after this many mm")
     e.add_argument("--threshold", type=float, default=25.0)
     e.add_argument("--feed", type=float, default=600)
+    f = sub.add_parser("find")
+    f.add_argument("--step", type=float, default=0.85,
+                   help="step as a fraction of half the field of view (default 0.85)")
+    f.add_argument("--max", type=float, default=200.0, help="give up after this many mm per direction")
+    f.add_argument("--margin", type=float, default=2.0, help="mm the photos reach beyond the board")
+    f.add_argument("--settle", type=float, default=0.5, help="s to wait after a move")
+    f.add_argument("--confirm", type=float, default=0.8,
+                   help="fraction of the frame beyond an edge that must be bed (default 0.8)")
+    f.add_argument("--feed", type=float, default=1500)
+    f.add_argument("--save", default="find.json")
     for name in ("plan", "trace", "shoot"):
         q = sub.add_parser(name)
         q.add_argument("--dx", type=float, required=True, help="mm to the opposite corner, signed")
@@ -480,8 +700,8 @@ def main():
                            help="focus stack: Z offsets in mm above the focus height, e.g. 0,0.5,1,1.5,2")
             q.add_argument("--zsettle", type=float, default=0.6, help="s to wait after a Z step")
     args = p.parse_args()
-    {"status": cmd_status, "calibrate": cmd_calibrate, "plan": cmd_plan,
-     "trace": cmd_trace, "shoot": cmd_shoot, "edge": cmd_edge}[args.cmd](args)
+    {"status": cmd_status, "calibrate": cmd_calibrate, "plan": cmd_plan, "trace": cmd_trace,
+     "shoot": cmd_shoot, "edge": cmd_edge, "find": cmd_find}[args.cmd](args)
 
 
 if __name__ == "__main__":

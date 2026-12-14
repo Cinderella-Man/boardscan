@@ -57,16 +57,29 @@ Then jog Z until the board is in focus.
 tools/grid_shoot.py calibrate
 ```
 
-**3. Find the area.** Put the camera over one corner of the board. Either measure the
-opposite corner yourself, or let `edge` find each edge. It starts on the bed outside the
-board and steps toward it until live view shows board:
+**3. Find the board.** Put the camera anywhere over the board and run `find`. It walks out
+in +X, −X, +Y and −Y, a bit under half a frame at a time, until live view shows bare bed at
+the far side of the frame. Before an edge counts, it steps past it and checks that the
+frame beyond is mostly bed. A white label or a thick printed logo has board behind it, so
+it gets rejected and the walk goes on. Then it prints a grid that covers the board, with
+2 mm to spare on every side. On the sample card it took under 2 minutes, and the edges
+agreed with measurements from the photos to within 0.3 mm:
 
 ```bash
-tools/grid_shoot.py status                          # where the machine is
-tools/grid_shoot.py edge --at -80 35 --dir x+       # start at X-80 Y35, step toward +X
-tools/grid_shoot.py plan  --dx -197 --dy 92         # photo count and time, no motion
-tools/grid_shoot.py trace --dx -197 --dy 92         # drive the outline slowly, no photos
+tools/grid_shoot.py find                            # prints --start/--dx/--dy, saves find.json
+tools/grid_shoot.py plan  --start X Y --dx DX --dy DY   # photo count and time, no motion
+tools/grid_shoot.py trace --start X Y --dx DX --dy DY   # drive the outline slowly, no photos
 ```
+
+`find` assumes a bare metal bed: it looks for regions that are bright, grey and smooth.
+Solder mask is dark and slightly tinted, gold and copper are saturated, and print and parts
+are full of edges. The bed is also out of focus, because it lies below the board. A silver
+region only counts as bed if it touches the frame border on the side being walked towards,
+so labels, holes and white print inside the board are ignored. It measures the outline
+along the four walk lines only, so a part sticking out elsewhere (a connector, say) needs a
+manual check or a larger `--margin`. On a different bed (wood, a spoilboard) the
+thresholds in `bed_mask()` will need adjusting. `edge --at X Y --dir x+` still finds a
+single edge by stepping from the bed towards the board.
 
 Watch the trace with a hand on the E-stop. It checks that the lens clears every part and
 that the machine reaches both ends.
@@ -122,6 +135,13 @@ the target position*. CNCjs does not lock the serial port, so the script checks 
 other programs using it. The CH340 adapter occasionally reports data ready and then
 returns nothing. pyserial raises an exception for that, and the script retries.
 
+**Live-view frames lag after a pause.** After the camera has been idle, the first two
+frames it hands out still show the old position. With small steps this goes unnoticed,
+because neighbouring frames look alike. With half-frame steps, every measurement landed one
+position behind. `live_frame()` now drops five frames and keeps the sixth. Live view also
+renders colour differently from the photos: the bare bed came out at 5–10% saturation
+in live view against 2–6% in photos, so tune `bed_mask()` on live-view frames, not photos.
+
 **Vibration was not a problem.** Live view keeps the mirror up, and the machine stands
 still during the exposure. A 1/6 s and a 1.3 s exposure were equally sharp. Waiting 1.5 s
 after each move was enough.
@@ -170,7 +190,8 @@ R, G and B as separate pages.
 ## Not done yet
 
 - A `sweep` command that picks the focus height and stack offsets automatically.
-- Finding the board outline automatically, rather than one edge at a time.
+- `find` measures the outline along four lines through the start point; it could also
+  trace the outline and skip grid positions that would show only bed.
 - Approaching every position from the same direction, to cancel backlash.
 - Shooting RAW in the grid (it saves JPEG only), and a RAW development step.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
