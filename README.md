@@ -90,6 +90,15 @@ tools/stack.py scans/card --jobs 3                   # one sharp photo per posit
 tools/mosaic.py scans/card --scale 4 --overview 3000 # mosaic.jpg + labelled overview
 ```
 
+To even out the brightness across each photo (see Notes), measure the falloff from the
+first mosaic's overlaps, apply it, and stitch again:
+
+```bash
+tools/vignette.py measure scans/card
+tools/vignette.py apply scans/card scans/card-flat
+tools/mosaic.py scans/card-flat --scale 4 --overview 3000
+```
+
 For full resolution, use openflexure-stitching. With its virtualenv active, `ofs_prep.py`
 converts the scan and prints the command to run:
 
@@ -120,8 +129,10 @@ after each move was enough.
 **Focus was the problem.** The first full scan was focused 1.75 mm below the board, and it looked fine
 until viewed at 100%. A sweep in 0.5 mm steps showed the board sharpest at +1.5 to +2 mm
 and the tallest capacitors at +3 mm. At about 1:1, f/16 acts like f/32 and diffraction
-softens everything a little. With focus stacking, f/5.6–f/8 and finer steps should be
-sharper. That hasn't been tried yet.
+softens everything a little. With focus stacking, there's no reason to stop down that far.
+At one position, a 6-height stack at f/8 scored 2.2× sharper on the flat board and 2.6× on
+a capacitor top than the same stack at f/16, and 100% crops agree. f/8 keeps only about
+0.5 mm sharp per shot, so it needs steps of 0.4 mm or less.
 
 **Machine positions alone are not good enough for stitching.** Tiles placed by stage
 position were off by about 2 mm on average and up to 4 mm, because two 3 mm calibration
@@ -132,8 +143,23 @@ it. openflexure-stitching, fitted over the whole 200 mm scan, measured a camera 
 **Tall parts show at the seams.** Neighbouring photos see tall parts from different angles,
 so averaging overlaps shows them twice. `mosaic.py` takes each pixel from the photo that
 saw it most head-on, with a 6 px soft seam. openflexure-stitching uses hard seams, which
-can cut lettering on tall parts in half. Lens vignetting leaves faint brightness steps at
-seams in both.
+can cut lettering on tall parts in half.
+
+**Each photo is darker in the middle and at the bottom than at the edges.** With the light
+coming from one side and the lens a few centimetres above the board, the lens shades the
+board under it. Together with ordinary vignetting, this showed up as a brightness step at
+every row of photos. Averaging all tiles to estimate the falloff failed, because the
+board's own pattern dominated the average. Comparing the same board spot in two
+overlapping photos works, because the content cancels. `vignette.py` fits that falloff
+(here: edges 1.2–1.6× brighter than the centre) and divides it out, which removes most of
+the steps. Some remain, because the lamp stays put while the camera moves, so part of the
+shading changes from one position to the next.
+
+**Colour fringes did not go away with a lateral-colour correction.** Hugin's `tca_correct`
+measured red 0.04% smaller and blue 0.07% larger than green, consistently across tiles.
+Applying that with `fulla` did not reduce the colour along edges; applying it inverted made
+things much worse. The fringes come mostly from slightly out-of-focus edges in the stack and
+from JPEG storing colour at half resolution. Shooting RAW might help.
 
 **openflexure-stitching** does the same alignment as `mosaic.py`, but better engineered. It
 rejects bad matches automatically, re-estimates the calibration, and writes gigapixel
@@ -146,7 +172,7 @@ R, G and B as separate pages.
 - A `sweep` command that picks the focus height and stack offsets automatically.
 - Finding the board outline automatically, rather than one edge at a time.
 - Approaching every position from the same direction, to cancel backlash.
-- Flat-field correction for vignetting.
+- Shooting RAW in the grid (it saves JPEG only), and a RAW development step.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
