@@ -22,7 +22,8 @@ stacking.
 - A GRBL-controlled CNC with a way to mount a camera on the Z axis. This was built on a
   Genmitsu 3030-PROVer MAX. Its firmware reports itself as "Grbl 1.1f / Grbl for ARM32".
   [hardware/](hardware/) has an OpenSCAD plate that bolts to its Z slider and takes a
-  1/4"-20 tripod screw.
+  1/4"-20 tripod screw. A small ball head between the plate and the camera lets you level
+  the camera (step 2).
 - A camera that [gphoto2](http://www.gphoto.org/proj/libgphoto2/support.php) can trigger
   and read live view from. Tested with a Canon EOS 200D. The scripts use Canon EOS config
   names (`viewfinder`, `imageformat`, `shutterspeed`, ...), so other brands need small changes.
@@ -51,13 +52,43 @@ disabled, Wi-Fi off (on Canon bodies, USB control can be blocked while Wi-Fi is 
 Autofocus can't lock through extension tubes, and the camera won't fire while it's trying.
 Then jog Z until the board is in focus.
 
-**2. Calibrate.** Two 3 mm test moves with a photo each give the mm-to-pixel mapping:
+**2. Level the camera. Don't skip this.** Do it before the first scan, and again whenever
+the camera has moved on its mount. If the sensor isn't parallel to the board, the plane in
+focus is tilted against it. At 1:1, each degree of tilt puts the two sides of a photo
+0.4 mm apart in focus, which is all that f/8 keeps sharp. Focus stacking hides some of it
+at the cost of extra heights, and the slight keystone it causes shows at the seams. Set by
+eye, the camera here was 2.3° off.
+
+First get close by hand. Loosen the ball head and lower the camera until the front rim of
+the lens sits flat on bare bed (the rim is square to the sensor). Tighten the ball head
+there. Lower it by hand, not with Z: the Z axis can crush a lens without noticing. Then jog
+up over a busy part of the board until it is roughly in focus, and measure what's left:
+
+```bash
+tools/level.py
+```
+
+In about a minute it finds focus with a live-view sweep, makes two 2 mm test moves to see
+which way X and Y run in the image, and takes 10 photos 0.4 mm apart. In each 0.8 mm patch,
+the photo where that patch is sharpest gives its focus height. A plane through those
+heights is tilted as much as the camera. It prints which way to tip the front of the lens
+and by how much. Nudge it, run `level.py` again, and repeat until it says "level enough":
+focus then differs by less than one 0.4 mm stack step across the frame. The directions are
+machine directions: X+ is the way the camera moves when you jog X+. Describing them by
+features of the board went wrong here once, because the board had been turned round while
+the camera was being levelled.
+
+`tools/level.py --scan scans/card` does the same for every position of a stacked scan, and
+also reports how the board's height changes across the bed.
+
+**3. Calibrate.** Do this after levelling, because any movement of the camera changes it.
+Two 3 mm test moves with a photo each give the mm-to-pixel mapping:
 
 ```bash
 tools/grid_shoot.py calibrate
 ```
 
-**3. Find the board.** Put the camera anywhere over the board and run `find`. It walks out
+**4. Find the board.** Put the camera anywhere over the board and run `find`. It walks out
 in +X, −X, +Y and −Y, a bit under half a frame at a time, until live view shows bare bed at
 the far side of the frame. Before an edge counts, it steps past it and checks that nothing
 beyond it is in focus. A white label or a thick printed logo has textured board behind it,
@@ -88,7 +119,7 @@ single edge by stepping from the bed towards the board.
 Watch the trace with a hand on the E-stop. It checks that the lens clears every part and
 that the machine reaches both ends.
 
-**4. Shoot.** `--stack` takes one photo per Z offset, in mm *above* the focus height. Z only
+**5. Shoot.** `--stack` takes one photo per Z offset, in mm *above* the focus height. Z only
 ever moves up from there, and comes back down before each XY move.
 
 ```bash
@@ -100,7 +131,7 @@ Ctrl-C sends a feed hold. `--resume` skips positions already on disk, and `--onl
 shoots just those. To choose the stack heights, first shoot one position with tall parts at
 `--stack 0,0.5,1,...,5`, and look at which heights the board and the tallest parts are sharp.
 
-**5. Merge and stitch.**
+**6. Merge and stitch.**
 
 ```bash
 tools/stack.py scans/card --jobs 3                   # one sharp photo per position
@@ -157,6 +188,14 @@ softens everything a little. With focus stacking, there's no reason to stop down
 At one position, a 6-height stack at f/8 scored 2.2× sharper on the flat board and 2.6× on
 a capacitor top than the same stack at f/16, and 100% crops agree. f/8 keeps only about
 0.5 mm sharp per shot, so it needs steps of 0.4 mm or less.
+
+**The camera was 2.3° off level, and it mattered.** Measured from a stacked scan with
+`level.py --scan`, focus differed by 0.63 mm between the top and bottom of every photo. In
+the lowest frames the bottom edge fell below the lowest stack height and came out soft.
+Resting the lens rim on a flat box got it to 1.6°. Three nudges, one of them the wrong
+way, brought one spot's reading to 0.75° and 0.34°. Over every position of the next scan,
+though, it read 1.3° and 0.7°, so a single spot is not enough to go by. That is 0.75 mm
+corner to corner, which one extra stack height covers.
 
 **Machine positions alone are not good enough for stitching.** Tiles placed by stage
 position were off by about 2 mm on average and up to 4 mm, because two 3 mm calibration
