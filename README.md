@@ -59,9 +59,9 @@ tools/grid_shoot.py calibrate
 
 **3. Find the board.** Put the camera anywhere over the board and run `find`. It walks out
 in +X, −X, +Y and −Y, a bit under half a frame at a time, until live view shows bare bed at
-the far side of the frame. Before an edge counts, it steps past it and checks that the
-frame beyond is mostly bed. A white label or a thick printed logo has board behind it, so
-it gets rejected and the walk goes on. Then it prints a grid that covers the board, with
+the far side of the frame. Before an edge counts, it steps past it and checks that nothing
+beyond it is in focus. A white label or a thick printed logo has textured board behind it,
+so it gets rejected and the walk goes on. Then it prints a grid that covers the board, with
 2 mm to spare on every side. On the sample card it took under 2 minutes, and the edges
 agreed with measurements from the photos to within 0.3 mm:
 
@@ -75,7 +75,11 @@ tools/grid_shoot.py trace --start X Y --dx DX --dy DY   # drive the outline slow
 Solder mask is dark and slightly tinted, gold and copper are saturated, and print and parts
 are full of edges. The bed is also out of focus, because it lies below the board. A silver
 region only counts as bed if it touches the frame border on the side being walked towards,
-so labels, holes and white print inside the board are ignored. It measures the outline
+so labels, holes and white print inside the board are ignored. Next to an edge that stands
+off the bed, the bed can lie in the board's shadow, too dark to pass as silver. So the edge
+is placed where in-focus detail stops, if that comes before the silver starts. On the
+sample card this mattered at the PCIe fingers, whose gold blurs into the shadow below them.
+Their tips had been cut off in earlier scans. It measures the outline
 along the four walk lines only, so a part sticking out elsewhere (a connector, say) needs a
 manual check or a larger `--margin`. On a different bed (wood, a spoilboard) the
 thresholds in `bed_mask()` will need adjusting. `edge --at X Y --dir x+` still finds a

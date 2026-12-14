@@ -379,14 +379,9 @@ def cmd_edge(args):
 BLOCK = 4          # classify the live-view frame in 4x4-pixel blocks
 
 
-def bed_mask(im, lum_min=85, sat_max=0.11, tex_max=3.0):
-    """Blocks that look like a bare aluminium bed: bright enough, grey (unsaturated) and
-    smooth (the bed is plain and also out of focus, below the board). Solder mask is dark
-    and slightly tinted, gold and copper are saturated, print and parts are full of edges.
-    Measured in Canon 200D live view: bed (even in the lens's shadow) lum 103-130 or more,
-    sat 5-10 %, texture 0-2; black solder mask median lum 57, sat 12 %, texture 5.
-    White labels and thick print can pass too; cmd_find confirms candidates by looking
-    past them."""
+def block_features(im):
+    """Per 4x4 block of a live-view frame: brightness (0-255), saturation (0-1) and fine
+    texture (mean deviation from a 2 px blur)."""
     import numpy as np
     from PIL import ImageFilter
     g = im.convert("L")
@@ -398,7 +393,29 @@ def bed_mask(im, lum_min=85, sat_max=0.11, tex_max=3.0):
     def blocks(x):
         h, w = x.shape[0] // BLOCK * BLOCK, x.shape[1] // BLOCK * BLOCK
         return x[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).mean((1, 3))
-    m = (blocks(lum) > lum_min) & (blocks(sat) < sat_max) & (blocks(tex) < tex_max)
+    return blocks(lum), blocks(sat), blocks(tex)
+
+
+def board_evidence(im, tex_min=3.0):
+    """Blocks that are clearly board: in focus, so full of fine detail (mask grain, print,
+    parts, gold fingers: texture 3-27). Whatever lies beyond the edge is the bed, below
+    the board and blurred (texture < 1). Colour alone is not proof: a blurred reflection of
+    gold fingers is just as saturated as the fingers."""
+    _, _, tex = block_features(im)
+    return tex > tex_min
+
+
+def bed_mask(im, lum_min=75, sat_max=0.11, tex_max=3.0):
+    """Blocks that look like a bare aluminium bed: bright enough, grey (unsaturated) and
+    smooth (the bed is plain and also out of focus, below the board). Solder mask is dark
+    and slightly tinted, gold and copper are saturated, print and parts are full of edges.
+    Measured in Canon 200D live view: bed lum 81-130 or more (less in shadow), sat 5-13 %,
+    texture 0-2; black solder mask median lum 54, sat 13 %, texture 9; PCIe gold fingers
+    sat 15-65 %. White labels and thick print can pass too; cmd_find confirms candidates
+    by looking past them."""
+    import numpy as np
+    lum, sat, tex = block_features(im)
+    m = (lum > lum_min) & (sat < sat_max) & (tex < tex_max)
     # opening: erode then dilate, so thin bright print can't pass as bed
     for op in (np.logical_and, np.logical_or):
         out = m.copy()
@@ -447,11 +464,13 @@ def frame_geometry(im, M, calib_width, axis, sign):
     return m, s, t, px_per_mm
 
 
-def bed_beyond(im, M, calib_width, axis, sign, offset_mm, gap_mm=1.0):
-    """Fraction of the frame beyond `offset_mm` (+ a small gap) that looks like bed."""
-    m, s, _, px_per_mm = frame_geometry(im, M, calib_width, axis, sign)
+def clear_beyond(im, M, calib_width, axis, sign, offset_mm, gap_mm=1.0):
+    """Fraction of the frame beyond `offset_mm` (+ a small gap) with no board in it, i.e.
+    no in-focus detail. The bed is below the board and blurred, even where it is dark
+    (in shadow past an overhanging connector); a label or logo has textured board behind."""
+    _, s, _, px_per_mm = frame_geometry(im, M, calib_width, axis, sign)
     region = s > (offset_mm + gap_mm) * px_per_mm
-    return float(m[region].mean()) if region.any() else 0.0
+    return float((~board_evidence(im))[region].mean()) if region.any() else 0.0
 
 
 def edge_in_frame(im, M, calib_width, axis, sign, strips=8):
@@ -470,13 +489,23 @@ def edge_in_frame(im, M, calib_width, axis, sign, strips=8):
     bed = np.isin(lab, keep)
     if not bed.any():
         return None
+    ev = board_evidence(im)
     pts = []
     cuts = np.linspace(t.min(), t.max(), strips + 1)
     for a, b in zip(cuts[:-1], cuts[1:]):
         sel = (t >= a) & (t < b)
         if (bed & sel).sum() < 10:
             continue
-        e = np.percentile(s[bed & sel], 2)
+        e = np.percentile(s[bed & sel], 2)                 # where the bright bed starts
+        # Where clear board evidence stops, scanning outwards in 1-block bands. Past an
+        # edge that hangs over the bed (a PCIe connector, say), the bed is in shadow and
+        # far out of focus: a dark smooth band that is neither bright bed nor board.
+        ss, es = s[sel], ev[sel]
+        bands = np.arange(np.floor(ss.min()), e + 1)
+        boardy = [c for c in bands if es[(ss >= c) & (ss < c + 1)].mean() >= 0.3]
+        if not boardy:
+            continue
+        e = min(e, boardy[-1] + 1)
         near = sel & (s < e)
         if near.sum() and (~bed[near]).mean() >= 0.5:      # board before the edge
             pts.append(((a + b) / 2, e))
@@ -498,9 +527,9 @@ def cmd_find(args):
     measure each edge, then print the outline and the grid that covers it.
 
     A candidate edge is confirmed before it counts: the camera moves so the candidate sits a
-    quarter frame behind the centre, and most of the frame beyond it must be bed. A white
-    label or a thick printed logo has board again behind it, so it is rejected and the walk
-    goes on."""
+    quarter frame behind the centre, and the frame beyond it must show no board (no
+    in-focus detail). A white label or a thick printed logo has board again behind it, so
+    it is rejected and the walk goes on."""
     calib = json.load(open(args.calib))
     M, size = calib["px_per_mm"], calib.get("image_size", [6000, 4000])
     fx, fy = fov_mm(M, size)
@@ -539,18 +568,19 @@ def cmd_find(args):
                 back = fov / 4                                     # candidate a quarter frame behind
                 advance(hit[0] + back)
                 frame = live_frame(cam)
-                frac = bed_beyond(frame, M, size[0], axis, sign, -back)
+                frac = clear_beyond(frame, M, size[0], axis, sign, -back)
                 if frac < args.confirm:
-                    print(f"{name}: silver at {axis.upper()}{candidate:.1f} isn't the bed "
-                          f"(only {frac:.0%} bed beyond it), walking on", flush=True)
+                    print(f"{name}: silver at {axis.upper()}{candidate:.1f} isn't the edge "
+                          f"(board continues beyond it, {frac:.0%} clear), walking on", flush=True)
+                    advance(step)                                  # always make progress
                     continue
                 again = edge_in_frame(frame, M, size[0], axis, sign)
                 pos = x if axis == "x" else y
                 edge = pos + sign * (again[0] if again and abs(again[1]) <= 5 else -back)
                 angle = again[1] if again and abs(again[1]) <= 5 else hit[1]
-                found[name] = {"edge": edge, "angle": angle, "at": [x, y], "bed_beyond": frac}
+                found[name] = {"edge": edge, "angle": angle, "at": [x, y], "clear_beyond": frac}
                 print(f"{name}: edge at {axis.upper()}{edge:.2f} (angle {angle:+.1f} deg, "
-                      f"{frac:.0%} bed beyond it, seen from X{x:.1f} Y{y:.1f})", flush=True)
+                      f"{frac:.0%} clear beyond it, seen from X{x:.1f} Y{y:.1f})", flush=True)
                 break
             else:
                 print(f"{name}: no edge within {args.max:.0f} mm", flush=True)
@@ -674,7 +704,7 @@ def main():
     f.add_argument("--margin", type=float, default=2.0, help="mm the photos reach beyond the board")
     f.add_argument("--settle", type=float, default=0.5, help="s to wait after a move")
     f.add_argument("--confirm", type=float, default=0.8,
-                   help="fraction of the frame beyond an edge that must be bed (default 0.8)")
+                   help="fraction of the frame beyond an edge that must be clear of board (default 0.8)")
     f.add_argument("--feed", type=float, default=1500)
     f.add_argument("--save", default="find.json")
     for name in ("plan", "trace", "shoot"):
