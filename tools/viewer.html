@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board Viewer</title>
+<!-- Zoomable viewer for a Deep Zoom (DZI) image, e.g. openflexure-stitching's --stitch_dzi
+     output. Put this file in a folder served over HTTP and open
+     viewer.html?dzi=path/to/stitched.dzi (path relative to this page). Browsers block DZI
+     tiles over file://, so a quick local server works: python3 -m http.server -->
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/openseadragon.min.js"></script>
+<style>
+  :root { --bg: #f4f4f2; --fg: #1d1d1b; --muted: #6b6b66; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #ecebe6; --muted: #9a9993; } }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+               font: 14px/1.4 system-ui, sans-serif; }
+  header { padding: 8px 16px; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+  header span { color: var(--muted); }
+  #view { position: absolute; top: 40px; bottom: 0; left: 0; right: 0; }
+</style>
+</head>
+<body>
+<header><strong id="name">Board</strong><span>scroll to zoom, drag to pan</span></header>
+<div id="view"></div>
+<script>
+  const dzi = new URLSearchParams(location.search).get("dzi");
+  document.getElementById("name").textContent = dzi || "Add ?dzi=path/to/image.dzi to the URL";
+  if (dzi) OpenSeadragon({
+    id: "view",
+    tileSources: dzi,
+    prefixUrl: "https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/images/",
+    showNavigator: true,
+    maxZoomPixelRatio: 4,
+    animationTime: 0.4,
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,155 @@
+# boardscan
+
+Scan a circuit board at about 4 µm per pixel with a hobby CNC machine and a DSLR.
+
+The CNC carries the camera over the board in a grid. At each position it takes a few photos
+at different heights. Those are merged into one sharp photo, and all positions are stitched
+into a single image you can zoom into.
+
+![The back of a graphics card, stitched from 130 positions](docs/board.jpg)
+
+The back of a graphics card, 202 × 95 mm: 130 positions, 4 heights each, stitched into
+13,917 × 6,949 px at quarter scale. The full-resolution image, 55,632 × 27,984 px
+(461 MB), is in [boardscan-images](https://github.com/Cinderella-Man/boardscan-images).
+
+![The same capacitor from one focus height and from a 4-height focus stack](docs/focus_stack.jpg)
+
+At this magnification only about 0.5 mm of depth is sharp, so parts 1–2 mm tall need focus
+stacking.
+
+## What you need
+
+- A GRBL-controlled CNC with a way to mount a camera on the Z axis. This was built on a
+  Genmitsu 3030-PROVer MAX. Its firmware reports itself as "Grbl 1.1f / Grbl for ARM32".
+  [hardware/](hardware/) has an OpenSCAD plate that bolts to its Z slider and takes a
+  1/4"-20 tripod screw.
+- A camera that [gphoto2](http://www.gphoto.org/proj/libgphoto2/support.php) can trigger
+  and read live view from. Tested with a Canon EOS 200D. The scripts use Canon EOS config
+  names (`viewfinder`, `imageformat`, `shutterspeed`, ...), so other brands need small changes.
+- Macro optics around 1:1. Here: EF-S 18-55 mm at 55 mm with extension tubes. Tubes with
+  electrical contacts let the camera still set the aperture.
+- Steady, diffuse light from the side, on its own stand, not touching the machine.
+- Linux. Everything runs on the computer the camera and the CNC are plugged into.
+
+```bash
+sudo apt install gphoto2 python3-gphoto2 python3-serial python3-numpy python3-pil \
+                 hugin-tools enfuse
+```
+
+Optional, for full-resolution output: [openflexure-stitching](https://gitlab.com/openflexure/openflexure-stitching)
+in a virtualenv. On Ubuntu 26.04 it also needed `python3-venv` and `libvips42t64` from apt.
+
+## Workflow
+
+Run everything from the repo folder. `calib.json` and `scans/` are written there, and git
+ignores both. `--port` (or `BOARDSCAN_PORT`) selects the serial port, `/dev/ttyUSB0` by
+default. Only one program can own the port, so disconnect your G-code sender (CNCjs etc.)
+first.
+
+**1. Set up the camera.** Mode dial on M, lens on MF, stabiliser off, auto power-off
+disabled, Wi-Fi off (on Canon bodies, USB control can be blocked while Wi-Fi is on).
+Autofocus can't lock through extension tubes, and the camera won't fire while it's trying.
+Then jog Z until the board is in focus.
+
+**2. Calibrate.** Two 3 mm test moves with a photo each give the mm-to-pixel mapping:
+
+```bash
+tools/grid_shoot.py calibrate
+```
+
+**3. Find the area.** Put the camera over one corner of the board. Either measure the
+opposite corner yourself, or let `edge` find each edge. It starts on the bed outside the
+board and steps toward it until live view shows board:
+
+```bash
+tools/grid_shoot.py status                          # where the machine is
+tools/grid_shoot.py edge --at -80 35 --dir x+       # start at X-80 Y35, step toward +X
+tools/grid_shoot.py plan  --dx -197 --dy 92         # photo count and time, no motion
+tools/grid_shoot.py trace --dx -197 --dy 92         # drive the outline slowly, no photos
+```
+
+Watch the trace with a hand on the E-stop. It checks that the lens clears every part and
+that the machine reaches both ends.
+
+**4. Shoot.** `--stack` takes one photo per Z offset, in mm *above* the focus height. Z only
+ever moves up from there, and comes back down before each XY move.
+
+```bash
+tools/grid_shoot.py shoot --dx -197 --dy 92 --out scans/card --shutter 1.3 --aperture 16 \
+    --stack 1,1.75,2.5,3.25
+```
+
+Ctrl-C sends a feed hold. `--resume` skips positions already on disk, and `--only r07_c05,...`
+shoots just those. To choose the stack heights, first shoot one position with tall parts at
+`--stack 0,0.5,1,...,5`, and look at which heights the board and the tallest parts are sharp.
+
+**5. Merge and stitch.**
+
+```bash
+tools/stack.py scans/card --jobs 3                   # one sharp photo per position
+tools/mosaic.py scans/card --scale 4 --overview 3000 # mosaic.jpg + labelled overview
+```
+
+For full resolution, use openflexure-stitching. With its virtualenv active, `ofs_prep.py`
+converts the scan and prints the command to run:
+
+```bash
+python tools/ofs_prep.py scans/card scans/card-ofs
+```
+
+Its `--stitch_dzi` output opens in [tools/viewer.html](tools/viewer.html) (OpenSeadragon)
+from any HTTP server.
+
+`tools/snap.sh` takes a single photo and prints a sharpness score, which helps when focusing.
+Set `BOARDSCAN_HOST` to run it from another computer over ssh.
+
+## Notes
+
+These are things that were not obvious, found while scanning the first board.
+
+**This machine's firmware sends `ok` before a move has finished**, even for a `G4` dwell,
+which stock GRBL uses as a sync point. `grid_shoot.py` polls `?` until the controller reports Idle *at
+the target position*. CNCjs does not lock the serial port, so the script checks `/proc` for
+other programs using it. The CH340 adapter occasionally reports data ready and then
+returns nothing. pyserial raises an exception for that, and the script retries.
+
+**Vibration was not a problem.** Live view keeps the mirror up, and the machine stands
+still during the exposure. A 1/6 s and a 1.3 s exposure were equally sharp. Waiting 1.5 s
+after each move was enough.
+
+**Focus was the problem.** The first full scan was focused 1.75 mm below the board, and it looked fine
+until viewed at 100%. A sweep in 0.5 mm steps showed the board sharpest at +1.5 to +2 mm
+and the tallest capacitors at +3 mm. At about 1:1, f/16 acts like f/32 and diffraction
+softens everything a little. With focus stacking, f/5.6–f/8 and finer steps should be
+sharper. That hasn't been tried yet.
+
+**Machine positions alone are not good enough for stitching.** Tiles placed by stage
+position were off by about 2 mm on average and up to 4 mm, because two 3 mm calibration
+moves don't measure scale and rotation precisely. Matching every overlap and solving for all positions together fixes
+it. openflexure-stitching, fitted over the whole 200 mm scan, measured a camera rotation of
+−1.2° where the short calibration gave +0.6°.
+
+**Tall parts show at the seams.** Neighbouring photos see tall parts from different angles,
+so averaging overlaps shows them twice. `mosaic.py` takes each pixel from the photo that
+saw it most head-on, with a 6 px soft seam. openflexure-stitching uses hard seams, which
+can cut lettering on tall parts in half. Lens vignetting leaves faint brightness steps at
+seams in both.
+
+**openflexure-stitching** does the same alignment as `mosaic.py`, but better engineered. It
+rejects bad matches automatically, re-estimates the calibration, and writes gigapixel
+output (JPEG, pyramidal OME-TIFF, DZI) in about two minutes for 130 tiles. Two workarounds
+were needed for version 0.3.1, and both are described in `ofs_prep.py`. Its OME-TIFF stores
+R, G and B as separate pages.
+
+## Not done yet
+
+- A `sweep` command that picks the focus height and stack offsets automatically.
+- Finding the board outline automatically, rather than one edge at a time.
+- Approaching every position from the same direction, to cancel backlash.
+- Flat-field correction for vignetting.
+- Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
+- Homing and soft limits. On this machine the limit switches stopped a trace twice.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

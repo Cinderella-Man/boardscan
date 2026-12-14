@@ -1,0 +1,11 @@
+# photos and scan output (hundreds of MB per board)
+photos/
+scans/
+*.CR2
+*.ome.tiff
+*_files/
+__pycache__/
+*.pyc
+# per-setup calibration, written where you run grid_shoot.py
+calib.json
+calib_*.jpg
