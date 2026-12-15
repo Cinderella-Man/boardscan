@@ -696,6 +696,11 @@ SAMPLE_CARD_SEEDS = {
         ("U27", "QFN-20 3x3 P0.4", 145.0, 93.74, 270, "uP1666Q; silkscreen triangle at pin 1, top right"),
         ("Q37", "DFN-8 3x3 P0.65", 165.5, 66.2, 90, "B3103; pin 1 dot bottom left"),
         ("Q38", "DFN-8 3x3 P0.65", 169.05, 64.4, 270, "B3103; pin 1 dot top right"),
+        ("Q132", "SOT-23", 39.5, 45.7, 270, "two leads up, one down"),
+        ("U19", "QFN-16 4x4 P0.65", 38.55, 58.15, 0, "INA3221; silkscreen triangle at pin 1, left"),
+        ("Q515", "SOT-23", 38.35, 85.7, 270, "two leads up, one down"),
+        (None, "SOT-23-6", 39.05, 88.75, 90, "marking 702E, upright, so pin 1 bottom left"),
+        (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
     ],
 }
 
@@ -703,7 +708,7 @@ SAMPLE_CARD_SEEDS = {
 PACKAGE_SIZE = {"GPU BGA": (39.9, 39.8), "inductor 5x5": (5.2, 5.2)}
 
 # SOT codes printed on the sample card's small transistors and diodes (see marked_parts)
-SAMPLE_CARD_SOT_CODES = r"^(K72\w?|K7\d|WM|1P|L43\w?|138\w?)$"
+SAMPLE_CARD_SOT_CODES = r"(K72|^K7\d|^WM$|^1P$|^L43|^138|^76\w?$)"
 
 
 def local_metal(img, x_mm, y_mm, px_mm, r_mm=8.0):
@@ -823,7 +828,9 @@ def pair_designators(parts, labels, max_mm=3.0):
                 continue
             # a matching kind (C on a capacitor) is worth half a millimetre; an empty
             # footprint is a poorer home for a label than a part
-            cand.append((d + (0.0 if kind == pk else 0.5) + (0.0 if p.get("populated", True) else 0.8), i, j))
+            # a diode or inductor label on a chip with a ceramic-coloured body is unlikely
+            miss = 0.0 if kind == pk else 1.5 if (kind in ("D", "L") and pk == "C") else 0.5
+            cand.append((d + miss + (0.0 if p.get("populated", True) else 0.8), i, j))
     # big parts carry their labels farther out
     cand = [(c - (0.3 if parts[j]["w_mm"] * parts[j]["h_mm"] > 20 else 0.0), i, j) for c, i, j in cand]
     cand.sort()
@@ -901,20 +908,32 @@ def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_scor
         if set(t.upper()) <= set("0O.") and len(t) != 3 or len(t) > 8:
             continue
         resistor = re.match(RESISTOR_CODE, t.upper().replace("O", "0")) is not None
-        if not resistor and not (codes and re.match(codes, t, re.I)):
+        if not resistor and not (codes and re.search(codes, t, re.I)):
             continue
         if any(inside(p, m["x_mm"], m["y_mm"], 0.3) for p in taken + out):
             continue
-        tries = ([(F.chip_footprint(c, "R"), c, a) for c in ("0603", "0805", "1206", "2010", "2512") for a in (0, 90)]
-                 if resistor else [(F.PACKAGES[p], p, a) for p in packages for a in (0, 90, 180, 270)])
-        best = (0.0, None)
+        if resistor:
+            # the value is printed along the part; a bare number (101, 000) is a chip up to 1206
+            sizes = ("0603", "0805", "1206") if t.isdigit() else ("0603", "0805", "1206", "2010", "2512")
+            axes = (90,) if m.get("vertical") else (0,) if "vertical" in m else (0, 90)
+            tries = [(F.chip_footprint(c, "R"), c, a) for c in sizes for a in axes]
+        else:
+            tries = [(F.PACKAGES[p], p, a) for p in packages for a in (0, 90, 180, 270)]
         lm = local_metal(img, m["x_mm"], m["y_mm"], px_mm, r_mm=4.5)
-        for fid, pkg, a in tries:
+        fits = []
+        for n, (fid, pkg, a) in enumerate(tries):
             q, s = footprint_part(fid, m["x_mm"], m["y_mm"], a, px_mm=px_mm, reach_mm=1.0, metal=lm)
-            if s is not None and s > best[0]:
-                best = (s, (pkg, q))
-        if best[0] >= min_score:
-            pkg, q = best[1]
+            # the marking is printed on the part: the fit has to cover it
+            if s is not None and inside(q, m["x_mm"], m["y_mm"], -0.1):
+                fits.append((s, n, (pkg, q)))
+        if not fits:
+            continue
+        top = max(f[0] for f in fits)
+        # a small chip fits inside a big one's solder: take the biggest that fits nearly as well
+        best = max(fits, key=lambda f: (f[0] >= 0.9 * top, f[1] if resistor else f[0], f[0]))
+        need = min_score + (0.1 if t.isdigit() else 0.0)       # digits alone may be a silk fragment
+        if best[0] >= need:
+            pkg, q = best[2]
             q.update(package=pkg, kind="R" if resistor else "Q" if pkg in ("SOT-23", "SOT-363") else "U",
                      marking=t, confidence=round(best[0], 3),
                      how=f"marking '{t}' read by OCR, fitted to the solder ({best[0]:.2f})"

@@ -60,6 +60,7 @@ PACKAGES = {
     "TO-252-3": "Package_TO_SOT_SMD:TO-252-3_TabPin2",
     "DFN-10 3x3": "Package_DFN_QFN:DFN-10-1EP_3x3mm_P0.5mm_EP1.55x2.48mm",
     "DFN-8 3x3 P0.65": "Package_DFN_QFN:DFN-8-1EP_3x3mm_P0.65mm_EP1.55x2.4mm",
+    "QFN-16 4x4 P0.65": "Package_DFN_QFN:QFN-16-1EP_4x4mm_P0.65mm_EP2.15x2.15mm",
     "QFN-20 3x3 P0.4": "Package_DFN_QFN:QFN-20-1EP_3x3mm_P0.4mm_EP1.65x1.65mm",
     "Mini-Fit Jr 2x03 horizontal": "Connector_Molex:Molex_Mini-Fit_Jr_5569-06A1_2x03_P4.20mm_Horizontal",
     "JST PH 1x04 vertical": "Connector_JST:JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical",

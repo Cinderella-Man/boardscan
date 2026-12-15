@@ -1,27 +1,99 @@
 # Parts: from the scans to footprints with designators
 
-Work in progress (night of 2026-12-15/16). `tools/find_parts.py` finds the parts on one scanned
-side of a board, measures them, picks a KiCad footprint with `tools/footprints.py` and gives each
-the reference designator printed next to it. The output is one JSON file per side, in that side's
-pixels turned into millimetres (x right, y down, 252.2 px per mm on the sample card).
+`tools/find_parts.py` finds the parts on one scanned side of a board, measures them, picks a
+KiCad footprint for each with `tools/footprints.py` and gives it the reference designator printed
+next to it. The output is one JSON file per side, in that side's own millimetres: pixels of the
+squared full-size scan divided by the scale (252.2 px per mm on the sample card, from the PCIe
+fingers), x right, y down. The back is not mirrored here: a back-side scan is treated as a top
+view of the back, and whoever builds the board mirrors the footprint when it goes on B.Cu.
 
-## Method, in short
+Status: first full version, made in one night on the sample card (an NVIDIA P106-090 mining
+card). Numbers below are from that card.
 
-- **Designators.** RapidOCR reads the silkscreen at three scales (1/2, 1/4 and 1/8 of the full
-  size), each tile also turned by 90 degrees; readings at the same spot vote. A reading counts as
-  a designator when it is light print on the dark mask and 1.1 to 3 mm tall (part markings are
-  smaller, embossed choke markings bigger).
-- **Repeated parts** (the power MOSFETs, the chokes) are found by template matching one measured
-  example at four rotations.
-- **Round capacitors**: the bright aluminium top, then the silkscreen ring around it, which is
-  printed on the board and so gives the footprint's centre (the top of a 9 mm can is shifted by
-  parallax by up to 1.4 mm). The stripe on the top marks the negative lead.
-- **One-of-a-kind ICs** are placed by eye on a gridded crop and then fitted to the solder:
-  the footprint's pads are slid over the solder mask until most of their copper lands on solder.
-- **Two-terminal parts** (resistors, capacitors) and empty two-pad footprints: rectangles from
-  pairs of solder blobs and from whole bright or coloured components, scored by a classifier
-  trained on hand-labelled examples.
-- **Pairing**: each label goes to the part whose outline is nearest and whose kind suits its
-  prefix (C to capacitors, MQ and Q to transistors ...), closest pairs first.
+![Front, GPU power stage: MOSFETs, chokes, capacitors and the controller as footprints, chips in
+green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_stage.jpg)
 
-Numbers, limits and how to run will follow with the whole-board version.
+## What it finds, and how
+
+| What | How | On the sample card |
+|---|---|---|
+| Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger). | front 121, back 154 labels; ~95 % read right (hand-checked front sheet) |
+| Repeated big parts (power MOSFETs, chokes, GDDR5 memory, tantalums) | Template matching of one measured example at four rotations; the example's geometry (pads, pin 1) carried to every match | 15 PDFN-8 MOSFETs, 5 chokes, 6 GDDR5, 5 tantalums |
+| Round capacitors | The bright aluminium top (or a value the OCR read on it) as a seed, then the silkscreen ring around it: printed on the board, so it gives the footprint's centre, while the top of a 9 mm can is shifted up to 1.4 mm by parallax. The stripe on the top is the negative lead. | 10 of 10 |
+| One-of-a-kind ICs and connectors | Placed by eye on a gridded crop (package, rough centre, angle read from the pin-1 mark), then fitted to the solder: the footprint's pads are slid over the solder mask until most of their copper lands on solder | 21 front, 10 back |
+| Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder | 24 |
+| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 764 hand-labelled rectangles says part, empty footprint or nothing | front 235, back 605 fitted |
+| PCIe edge | The library footprint fitted to the gold fingers found in the scan | 81 fingers, pitch 1.0025 mm |
+| BGA balls | Measured on the card's two empty GDDR5 footprints (bare balls): 17 rows x 10 columns, 0.8 mm; the footprint is generated from that ball map | fitted to 0.018 mm |
+
+The GPU itself is an outline only: its balls are hidden under the package.
+
+**Solder vs silkscreen.** Both are bright and colourless. Silkscreen lines are told apart by
+shape (straight runs at least 1 mm long and at most 0.42 mm wide that belong to a drawing at
+least 1.8 mm across) and by being whiter (L* about 230 against 160 for a capacitor's end caps).
+Before that second rule, the end caps of 1206 capacitors were taken for silkscreen and cut the
+parts in two.
+
+**Fitted or empty?** On this card a resistor's black body is as dark as the solder mask, and so
+is a SOT-23's. Two pads with mask between them can be an empty footprint or a part; the
+classifier learns the difference from the shape of the solder (a part's end caps are as wide as
+its body and short along it, and the body bridges the gap edge to edge). For transistors that
+didn't work well enough, so they are taken only where a marking was read.
+
+**Labels to parts.** Each label goes to the part whose outline is nearest and whose kind suits
+the label's prefix (C to capacitors, MQ and Q to transistors, ...), closest pairs first; where
+two labels are about as close to one part, the one with no other part nearby takes it. Labels
+half hidden under a part (the chokes' L6, L24) are given by hand. Ids stay the same from one run
+to the next, so a netlist made from one version still points at the right parts.
+
+## Checked how
+
+Six crops (three per side) counted by eye on the overlays: 74 fitted chips, 62 found right
+(recall 84 %), 6 false finds (precision 91 %); 11 of 12 ICs and big parts right. The crowded
+crops are the weak ones (69-77 % recall): black 0402 resistors side by side, chips squeezed
+between others. Labels on the parts in those crops: 10 of 14 right.
+
+![Back: rows of 1206 capacitors cut apart, a tantalum-free corner, the uP1962S, B3103 MOSFETs and
+the empty transistor footprints on the right (not listed: no marking, no body)](img/parts_back.jpg)
+
+## Limits
+
+- Multi-pin footprints left empty (SOT, SO-8, connectors) are not listed: only two-pad empty
+  footprints and the empty BGA footprints are.
+- Pin 1 is read from a mark where there is one; where there isn't (several DFNs, SOT-23-5), the
+  angle is the footprint's default and pin 1 may be wrong. Each such part says so in `how`.
+- A code-marked resistor is sometimes fitted as a smaller chip at one end of the real one.
+- Two-terminal parts get R or C from their body colour (beige, brown, white: capacitor; black:
+  resistor) unless a label says otherwise; inductors and diodes in chip packages come out as R
+  or C.
+- The PCIe footprint's short section (B1-B11) is 1 mm off this card's fingers: the card's key
+  gap is 4.0 mm, the footprint's 3.0 mm.
+
+## How to run
+
+The tool works on the half-size side image as a NumPy array (`np.save` of the squared mosaic
+shrunk by 2) and on the OCR readings of the side. In one session on the sample card:
+
+```
+two_terminal(side.npy, classifier, px_per_mm)        # chips and empty footprints
+repeated_parts(...), round_caps(...), templated_parts(...), marked_parts(...)
+footprint_part(fp_id, x, y, angle, img, px_per_mm)   # a hand-placed part, fitted to the solder
+pair_designators(parts, labels)
+```
+
+The card-specific data (the examples to match, the hand-placed parts, the transistor codes) are
+tables near the top of each section in `find_parts.py` (`SAMPLE_CARD_*`).
+
+## Output format
+
+```
+{"side": "front", "image": "...", "px_per_mm": 252.2,
+ "parts": [{"id": "f0001", "x_mm", "y_mm", "w_mm", "h_mm", "angle_deg", "package",
+            "footprint": "Lib:Name" or null, "designator" or null, "marking" or null,
+            "height_mm" or null, "confidence", "pads": [{"x_mm", "y_mm", "w_mm", "h_mm", "shape",
+            "number"?}], "pin1": [x, y] or null, "populated": true/false, "how": "..."}],
+ "unpaired_labels": [{"text", "x_mm", "y_mm"}]}
+```
+
+`angle_deg` turns counter-clockwise as displayed, 0 = the footprint as drawn in the library.
+`pads` are in side mm, absolute. `footprint_generated` describes a generated footprint (GDDR5).
