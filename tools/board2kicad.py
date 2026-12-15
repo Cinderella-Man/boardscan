@@ -136,6 +136,22 @@ def generic_footprint(part, side, to_board):
     return fp
 
 
+def choke_pads(part):
+    """Two terminals for a moulded choke whose pads are hidden under its body: one at each end
+    of the long side, in side mm (an approximation: the real pads are out of sight)."""
+    w, h = part["w_mm"], part["h_mm"]
+    a = math.radians(part.get("angle_deg") or 0)
+    long_w = w >= h
+    L, S = (w, h) if long_w else (h, w)
+    off = L / 2 - 1.3
+    ux, uy = (math.cos(a), -math.sin(a)) if long_w else (math.sin(a), math.cos(a))
+    pads = []
+    for sgn in (-1, 1):
+        pads.append({"x_mm": part["x_mm"] + sgn * off * ux, "y_mm": part["y_mm"] + sgn * off * uy,
+                     "w_mm": 2.4 if long_w else S * 0.8, "h_mm": S * 0.8 if long_w else 2.4})
+    return pads
+
+
 def turned(points, angle, flip):
     """Where KiCad puts a footprint's pads (local mm) when flipped and/or turned: flipping
     negates y, then orientation a turns counter-clockwise as displayed (y down)."""
@@ -371,6 +387,7 @@ def main():
 
     # parts
     pads, placed = [], 0
+    report_counts = defaultdict(int)
     offsets = []
     for path in args.parts:
         pj = json.load(open(path))
@@ -380,6 +397,8 @@ def main():
         for k, part in enumerate(pj["parts"]):
             template = library_footprint(part.get("footprint"))
             generic = template is None
+            if generic and not part.get("pads") and part.get("kind") == "L" and part.get("w_mm"):
+                part = dict(part, pads=choke_pads(part), approximate=True)
             if generic:
                 if not part.get("pads"):
                     continue
@@ -392,6 +411,13 @@ def main():
             ref = part.get("designator") or f"{'X' if side == 'front' else 'XB'}{k + 1}"
             fp.SetReference(ref)
             fp.SetValue(part.get("marking") or part.get("package") or "?")
+            if part.get("populated") is False:
+                fp.SetValue("DNP " + (part.get("package") or ""))
+                fp.SetDNP(True)
+                fp.SetExcludedFromBOM(True)
+            report_counts["dnp" if part.get("populated") is False else "fitted"] += 1
+            if part.get("approximate"):
+                report_counts["approximate_pads"] += 1
             n_gen += generic
             n_lib += not generic
             if cost == cost:
@@ -480,6 +506,7 @@ def main():
     report["pad_offset_mm"] = {"median": float(np.median(offsets)) if offsets else None,
                                "p90": float(np.percentile(offsets, 90)) if offsets else None}
     report["placed"] = placed
+    report["part_counts"] = dict(report_counts)
     board.BuildConnectivity()
     pcbnew.SaveBoard(args.out, board)
 
