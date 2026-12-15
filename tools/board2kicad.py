@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Put both sides of a scanned board into one KiCad board: the outline, holes and vias, every
+part as a footprint, the copper seen on both outer layers joined into nets, and both scans as
+reference images.
+
+  board2kicad.py OUT.kicad_pcb --sides sides.json
+                 [--parts parts_front.json parts_back.json]
+                 [--copper copper_front.json copper_back.json]
+                 [--images FRONT.jpg BACK.jpg --image-px-per-mm 31.5] [--image-um 50]
+                 [--report report.json]
+
+The inputs are what `register_sides.py`/`find_holes.py`, `find_parts.py` and `find_copper.py`
+write (see their docs). Everything in them is in each side's own millimetres: pixels of that
+side's squared scan divided by its px per mm, x right, y down, as photographed. `sides.json`
+says how the back maps onto the front, and the front's millimetres are the board's.
+
+Parts become footprints from KiCad's own library (`footprint: "Lib:Name"`), turned and, on the
+back, mirrored so that their pads land on the pads that were measured; a part with no library
+footprint gets one built from its measured pads. Copper tracks go on F.Cu and B.Cu. Then
+everything that touches is joined: tracks to tracks, tracks to pads, and vias to both layers.
+Each connected group becomes a net, named after its first pad. The real board has inner layers
+the scans don't show, so a net here is only the part of a real net that the outer layers carry.
+
+Needs KiCad's Python module (`pcbnew`, KiCad 9) and its footprint library
+(`/usr/share/kicad/footprints`, or set KICAD_FOOTPRINTS). Pillow and numpy for the images.
+"""
+import argparse, base64, io, json, math, os, re, sys, uuid
+from collections import defaultdict
+
+import numpy as np
+from PIL import Image
+
+import pcbnew
+
+Image.MAX_IMAGE_PIXELS = None
+MM = 1_000_000                         # KiCad's internal unit is the nanometre
+ORIGIN_MM = (30.0, 30.0)               # where board mm (0, 0) goes on the sheet
+KICAD_DEFAULT_PPI = 300                # KiCad's size for an image with no resolution metadata
+FP_DIR = os.environ.get("KICAD_FOOTPRINTS", "/usr/share/kicad/footprints")
+
+
+# ---------------------------------------------------------------- geometry
+class Affine:
+    """2 x 3 matrix [[a, b, c], [d, e, f]]: (x, y) -> (a x + b y + c, d x + e y + f)."""
+
+    def __init__(self, m):
+        self.m = np.array(m, float).reshape(2, 3)
+
+    def __call__(self, x, y):
+        a, b, c, d, e, f = self.m.ravel()
+        return a * x + b * y + c, d * x + e * y + f
+
+    def inverse(self):
+        A = np.vstack([self.m, [0, 0, 1]])
+        return Affine(np.linalg.inv(A)[:2])
+
+    def angle_deg(self):
+        """Rotation of the x axis, counter-clockwise as displayed (y down)."""
+        a, d = self.m[0, 0], self.m[1, 0]
+        return -math.degrees(math.atan2(d, a))
+
+    def mirrors(self):
+        return np.linalg.det(self.m[:, :2]) < 0
+
+
+IDENTITY = Affine([[1, 0, 0], [0, 1, 0]])
+
+
+def vec(x_mm, y_mm):
+    return pcbnew.VECTOR2I(int(round((x_mm + ORIGIN_MM[0]) * MM)), int(round((y_mm + ORIGIN_MM[1]) * MM)))
+
+
+def mm_of(v):
+    return v.x / MM - ORIGIN_MM[0], v.y / MM - ORIGIN_MM[1]
+
+
+def point_segment(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    L = dx * dx + dy * dy
+    t = 0.0 if L == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+# ---------------------------------------------------------------- footprints
+_lib_cache = {}
+
+
+def library_footprint(ref):
+    """'Lib:Name' -> a FOOTPRINT from KiCad's library, or None."""
+    if ref not in _lib_cache:
+        fp = None
+        if ref and ":" in ref:
+            lib, name = ref.split(":", 1)
+            path = os.path.join(FP_DIR, lib + ".pretty")
+            if os.path.exists(os.path.join(path, name + ".kicad_mod")):
+                fp = pcbnew.FootprintLoad(path, name)
+        _lib_cache[ref] = fp
+    return _lib_cache[ref]
+
+
+def generic_footprint(part, side, to_board):
+    """A footprint built from the measured pads (and body), centred on the part, already in
+    board mm (so it is never flipped; on the back its pads are simply on the B layers)."""
+    fp = pcbnew.FOOTPRINT(None)
+    fp.SetFPIDAsString(f"boardscan:{part.get('package') or 'unknown'}")
+    cx, cy = to_board(part["x_mm"], part["y_mm"])
+    layers = ((pcbnew.F_Cu, pcbnew.F_Mask, pcbnew.F_Paste) if side == "front"
+              else (pcbnew.B_Cu, pcbnew.B_Mask, pcbnew.B_Paste))
+    turn = to_board.angle_deg()
+    for k, p in enumerate(part.get("pads") or [], 1):
+        pad = pcbnew.PAD(fp)
+        pad.SetNumber(str(k))
+        pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE if p.get("shape") == "circle" else pcbnew.PAD_SHAPE_RECTANGLE)
+        pw, ph = max(p.get("w_mm") or 0.3, 0.05), max(p.get("h_mm") or 0.3, 0.05)
+        if abs(round(turn / 90)) % 2 == 1:
+            pw, ph = ph, pw
+        pad.SetSize(pcbnew.VECTOR2I(int(pw * MM), int(ph * MM)))
+        lset = pcbnew.LSET()
+        for layer in layers:
+            lset.AddLayer(layer)
+        pad.SetLayerSet(lset)
+        px, py = to_board(p["x_mm"], p["y_mm"])
+        pad.SetPosition(pcbnew.VECTOR2I(int((px - cx) * MM), int((py - cy) * MM)))
+        fp.Add(pad)
+    w, h = part.get("w_mm") or 1.0, part.get("h_mm") or 1.0
+    body = pcbnew.PCB_SHAPE(fp)
+    body.SetShape(pcbnew.SHAPE_T_RECT)
+    body.SetStart(pcbnew.VECTOR2I(int(-w / 2 * MM), int(-h / 2 * MM)))
+    body.SetEnd(pcbnew.VECTOR2I(int(w / 2 * MM), int(h / 2 * MM)))
+    body.SetLayer(pcbnew.F_Fab if side == "front" else pcbnew.B_Fab)
+    body.SetWidth(int(0.1 * MM))
+    fp.Add(body)
+    if side == "back":
+        fp.SetLayer(pcbnew.B_Cu)
+    return fp
+
+
+def turned(points, angle, flip):
+    """Where KiCad puts a footprint's pads (local mm) when flipped and/or turned: flipping
+    negates y, then orientation a turns counter-clockwise as displayed (y down)."""
+    t = math.radians(angle)
+    c, s = math.cos(t), math.sin(t)
+    out = []
+    for x, y in points:
+        if flip:
+            y = -y
+        out.append((x * c + y * s, -x * s + y * c))
+    return out
+
+
+def chamfer(got, want):
+    d1 = np.mean([min(math.hypot(gx - wx, gy - wy) for gx, gy in got) for wx, wy in want])
+    d2 = np.mean([min(math.hypot(gx - wx, gy - wy) for wx, wy in want) for gx, gy in got])
+    return (d1 + d2) / 2
+
+
+def place(board, template, part, side, to_board, generic):
+    """Add a copy of `template` for `part`, turned (and on the back mirrored) so that its pads
+    land on the measured ones; returns (footprint, how far its pads are off in mm, or nan)."""
+    x, y = to_board(part["x_mm"], part["y_mm"])
+    fp = pcbnew.FOOTPRINT(template)
+    board.Add(fp)
+    if generic:
+        fp.SetPosition(vec(x, y))
+        return fp, 0.0
+    want = [to_board(p["x_mm"], p["y_mm"]) for p in (part.get("pads") or [])]
+    flip = side == "back"
+    base = part.get("angle_deg") or 0.0
+    if side == "back":
+        base = (-base if to_board.mirrors() else base) + to_board.angle_deg()
+    local = [(p.GetPosition().x / MM, p.GetPosition().y / MM) for p in template.Pads()]
+    angle, cost = base, float("nan")
+    if want and local:
+        options = []
+        for k in (0, 90, 180, 270):
+            a = base + k
+            got = [(x + px, y + py) for px, py in turned(local, a, flip)]
+            options.append((chamfer(got, want), a))
+        cost, angle = min(options)
+    fp.SetPosition(vec(x, y))
+    if flip:
+        fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+    fp.SetOrientationDegrees(angle)
+    return fp, cost
+
+
+# ---------------------------------------------------------------- nets
+class UnionFind:
+    def __init__(self):
+        self.p = {}
+
+    def find(self, a):
+        self.p.setdefault(a, a)
+        while self.p[a] != a:
+            self.p[a] = self.p[self.p[a]]
+            a = self.p[a]
+        return a
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.p[ra] = rb
+
+
+def join_nets(board, tracks, vias, pads, tol=0.02):
+    """Join what touches into nets. tracks: [(item, layer, x1, y1, x2, y2, w)], vias:
+    [(item, x, y, r)], pads: [(item, layers, x0, y0, x1, y1, ref, number)], in board mm."""
+    uf = UnionFind()
+    cell = 1.0
+    grid = defaultdict(list)                   # (layer, i, j) -> items
+
+    def cells(x0, y0, x1, y1):
+        for i in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
+            for j in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
+                yield i, j
+
+    for k, (it, layer, x1, y1, x2, y2, w) in enumerate(tracks):
+        for i, j in cells(min(x1, x2) - w, min(y1, y2) - w, max(x1, x2) + w, max(y1, y2) + w):
+            grid[(layer, i, j)].append(("t", k))
+    for k, (it, layers, x0, y0, x1, y1, ref, num) in enumerate(pads):
+        for layer in layers:
+            for i, j in cells(x0, y0, x1, y1):
+                grid[(layer, i, j)].append(("p", k))
+    for k, (it, x, y, r) in enumerate(vias):
+        for layer in ("F.Cu", "B.Cu"):
+            for i, j in cells(x - r, y - r, x + r, y + r):
+                grid[(layer, i, j)].append(("v", k))
+
+    def touches(a, b, layer):
+        ka, kb = a[1], b[1]
+        if a[0] == "t" and b[0] == "t":
+            _, _, x1, y1, x2, y2, w1 = tracks[ka]
+            _, _, u1, v1, u2, v2, w2 = tracks[kb]
+            lim = (w1 + w2) / 2 + tol
+            return min(point_segment(x1, y1, u1, v1, u2, v2), point_segment(x2, y2, u1, v1, u2, v2),
+                       point_segment(u1, v1, x1, y1, x2, y2), point_segment(u2, v2, x1, y1, x2, y2)) <= lim
+        if a[0] == "p" and b[0] == "p":
+            return False                       # pads join only through copper
+        if b[0] == "t":
+            a, b = b, a
+        if a[0] == "t":
+            _, _, x1, y1, x2, y2, w = tracks[a[1]]
+            if b[0] == "p":
+                _, _, px0, py0, px1, py1, _, _ = pads[b[1]]
+                for x, y in ((x1, y1), (x2, y2)):
+                    if px0 - w / 2 - tol <= x <= px1 + w / 2 + tol and py0 - w / 2 - tol <= y <= py1 + w / 2 + tol:
+                        return True
+                return False
+            _, vx, vy, r = vias[b[1]]
+            return point_segment(vx, vy, x1, y1, x2, y2) <= r + w / 2 + tol
+        # via and pad
+        v, p = (a, b) if a[0] == "v" else (b, a)
+        _, vx, vy, r = vias[v[1]]
+        _, _, px0, py0, px1, py1, _, _ = pads[p[1]]
+        return px0 - r <= vx <= px1 + r and py0 - r <= vy <= py1 + r
+
+    for (layer, i, j), items in grid.items():
+        for n, a in enumerate(items):
+            for b in items[n + 1:]:
+                if a != b and uf.find(a) != uf.find(b) and touches(a, b, layer):
+                    uf.union(a, b)
+
+    groups = defaultdict(list)
+    for kind, n in ([("t", k) for k in range(len(tracks))] + [("v", k) for k in range(len(vias))]
+                    + [("p", k) for k in range(len(pads))]):
+        groups[uf.find((kind, n))].append((kind, n))
+    nets, sizes = [], []
+    for members in groups.values():
+        ps = [pads[n] for kind, n in members if kind == "p"]
+        if len(members) < 2 or (not ps and len(members) < 2):
+            continue
+        if ps:
+            ref, num = sorted((p[6], p[7]) for p in ps)[0]
+            name = f"Net-({ref}-Pad{num})"
+        else:
+            name = f"Copper-{len(nets) + 1}"
+        net = pcbnew.NETINFO_ITEM(board, name)
+        board.Add(net)
+        for kind, n in members:
+            item = {"t": tracks, "v": vias, "p": pads}[kind][n][0]
+            item.SetNet(net)
+        nets.append(name)
+        sizes.append((len(ps), len(members)))
+    return nets, sizes
+
+
+# ---------------------------------------------------------------- images
+def image_block(png, cx, cy, um_per_px, layer):
+    b64 = base64.b64encode(png).decode()
+    lines = "\n".join("      " + b64[i: i + 76] for i in range(0, len(b64), 76))
+    scale = (um_per_px / 1000) / (25.4 / KICAD_DEFAULT_PPI)
+    return (f'  (image (at {cx + ORIGIN_MM[0]:.4f} {cy + ORIGIN_MM[1]:.4f}) (scale {scale:.6f}) '
+            f'(layer "{layer}") (uuid "{uuid.uuid4()}")\n    (data\n{lines}\n    )\n  )')
+
+
+def scan_png(path, px_per_mm, to_board, box_mm, um):
+    """The scan at `path` resampled onto the board's millimetres (box_mm = x0, y0, x1, y1) at
+    `um` µm per pixel, through `to_board` (side mm -> board mm). Returns PNG bytes."""
+    x0, y0, x1, y1 = box_mm
+    s = um / 1000
+    W, H = int((x1 - x0) / s), int((y1 - y0) / s)
+    inv = to_board.inverse().m                          # board mm -> side mm
+    # output pixel (u, v) -> board mm (x0 + s u, y0 + s v) -> side mm -> image px (* px_per_mm)
+    a, b, c = inv[0]
+    d, e, f = inv[1]
+    k = px_per_mm
+    coeffs = (k * a * s, k * b * s, k * (a * x0 + b * y0 + c),
+              k * d * s, k * e * s, k * (d * x0 + e * y0 + f))
+    im = Image.open(path).convert("RGB")
+    out = im.transform((W, H), Image.AFFINE, coeffs, resample=Image.BILINEAR, fillcolor=(0, 0, 0))
+    buf = io.BytesIO()
+    out.save(buf, "PNG", optimize=True)
+    return buf.getvalue(), (x0 + x1) / 2, (y0 + y1) / 2
+
+
+# ---------------------------------------------------------------- main
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("out")
+    p.add_argument("--sides", required=True, help="from register_sides.py: outline, holes, back -> front")
+    p.add_argument("--parts", nargs="*", default=[], help="parts_*.json from find_parts.py")
+    p.add_argument("--copper", nargs="*", default=[], help="copper_*.json from find_copper.py")
+    p.add_argument("--images", nargs=2, metavar=("FRONT", "BACK"), help="the squared scans (any size)")
+    p.add_argument("--image-px-per-mm", type=float, nargs="+",
+                   help="px per mm of the --images (one value, or front and back)")
+    p.add_argument("--image-um", type=float, default=50, help="resolution of the embedded scans")
+    p.add_argument("--report", help="write a JSON summary here")
+    args = p.parse_args()
+
+    sides = json.load(open(args.sides))
+    to_board = {"front": IDENTITY, "back": Affine(sides["back_to_front"]["matrix"])}
+    board = pcbnew.BOARD()
+    board.SetCopperLayerCount(2)
+    board.SetLayerName(pcbnew.User_1, "Scan.Front")
+    board.SetLayerName(pcbnew.User_2, "Scan.Back")
+    report = {"parts": {}, "holes": {}, "tracks": {}, "unmatched_footprints": []}
+
+    # outline
+    outline = sides["outline_mm"]["front"]
+    for (xa, ya), (xb, yb) in zip(outline, outline[1:] + outline[:1]):
+        seg = pcbnew.PCB_SHAPE(board)
+        seg.SetShape(pcbnew.SHAPE_T_SEGMENT)
+        seg.SetStart(vec(xa, ya))
+        seg.SetEnd(vec(xb, yb))
+        seg.SetLayer(pcbnew.Edge_Cuts)
+        seg.SetWidth(int(0.1 * MM))
+        board.Add(seg)
+
+    # parts
+    pads, placed = [], 0
+    offsets = []
+    for path in args.parts:
+        pj = json.load(open(path))
+        side = pj["side"]
+        tb = to_board[side]
+        n_lib = n_gen = 0
+        for k, part in enumerate(pj["parts"]):
+            template = library_footprint(part.get("footprint"))
+            generic = template is None
+            if generic:
+                if not part.get("pads"):
+                    continue
+                if part.get("footprint"):
+                    report["unmatched_footprints"].append(part["footprint"])
+                template = generic_footprint(part, side, tb)
+            fp, cost = place(board, template, part, side, tb, generic)
+            ref = part.get("designator") or f"{'X' if side == 'front' else 'XB'}{k + 1}"
+            fp.SetReference(ref)
+            fp.SetValue(part.get("marking") or part.get("package") or "?")
+            n_gen += generic
+            n_lib += not generic
+            if cost == cost:
+                offsets.append(cost)
+            for pad in fp.Pads():
+                bb = pad.GetBoundingBox()
+                x0, y0 = mm_of(pcbnew.VECTOR2I(bb.GetLeft(), bb.GetTop()))
+                x1, y1 = mm_of(pcbnew.VECTOR2I(bb.GetRight(), bb.GetBottom()))
+                layers = [n for n, l in (("F.Cu", pcbnew.F_Cu), ("B.Cu", pcbnew.B_Cu)) if pad.IsOnLayer(l)]
+                pads.append((pad, layers, x0, y0, x1, y1, ref, pad.GetNumber()))
+            placed += 1
+        report["parts"][side] = {"library": n_lib, "generic": n_gen}
+
+    # holes and vias
+    vias = []
+    counts = defaultdict(int)
+    for h in sides.get("holes", []):
+        x, y = (h["x_board_mm"], h["y_board_mm"]) if "x_board_mm" in h else to_board[h["side"]](h["x_mm"], h["y_mm"])
+        d = float(h.get("d_mm") or 0.3)
+        kind = h.get("kind", "unknown")
+        counts[kind] += 1
+        if kind == "via" or (kind == "unknown" and d < 0.8):
+            v = pcbnew.PCB_VIA(board)
+            v.SetPosition(vec(x, y))
+            size = max(d, 0.45)
+            v.SetWidth(int(size * MM))
+            v.SetDrill(int(max(0.2, size * 0.55) * MM))
+            v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+            board.Add(v)
+            vias.append((v, x, y, size / 2))
+        else:
+            # a plated hole of its own (mounting holes, pins no part claimed)
+            if any(px0 <= x <= px1 and py0 <= y <= py1 for _, _, px0, py0, px1, py1, _, _ in pads):
+                continue
+            fp = pcbnew.FOOTPRINT(board)
+            fp.SetFPIDAsString(f"boardscan:Hole_{d:.2f}mm")
+            pad = pcbnew.PAD(fp)
+            pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+            pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+            ring = d + (1.2 if kind == "mounting" else 0.5)
+            pad.SetSize(pcbnew.VECTOR2I(int(ring * MM), int(ring * MM)))
+            pad.SetDrillSize(pcbnew.VECTOR2I(int(d * MM), int(d * MM)))
+            pad.SetLayerSet(pad.PTHMask())
+            pad.SetNumber("1")
+            fp.Add(pad)
+            fp.SetPosition(vec(x, y))
+            fp.SetReference(f"H{counts[kind]}" if kind == "mounting" else f"TH{counts[kind]}")
+            board.Add(fp)
+            bb = pad.GetBoundingBox()
+            x0, y0 = mm_of(pcbnew.VECTOR2I(bb.GetLeft(), bb.GetTop()))
+            x1, y1 = mm_of(pcbnew.VECTOR2I(bb.GetRight(), bb.GetBottom()))
+            pads.append((pad, ["F.Cu", "B.Cu"], x0, y0, x1, y1, fp.GetReference(), "1"))
+    report["holes"] = dict(counts)
+
+    # copper
+    tracks = []
+    for path in args.copper:
+        cj = json.load(open(path))
+        side = cj["side"]
+        tb = to_board[side]
+        layer_name, layer = ("F.Cu", pcbnew.F_Cu) if side == "front" else ("B.Cu", pcbnew.B_Cu)
+        n = 0
+        for t in cj.get("tracks", []):
+            x1, y1 = tb(t["x1_mm"], t["y1_mm"])
+            x2, y2 = tb(t["x2_mm"], t["y2_mm"])
+            w = float(t.get("width_mm") or 0.1)
+            tr = pcbnew.PCB_TRACK(board)
+            tr.SetStart(vec(x1, y1))
+            tr.SetEnd(vec(x2, y2))
+            tr.SetWidth(int(w * MM))
+            tr.SetLayer(layer)
+            board.Add(tr)
+            tracks.append((tr, layer_name, x1, y1, x2, y2, w))
+            n += 1
+        report["tracks"][side] = n
+
+    nets, sizes = join_nets(board, tracks, vias, pads)
+    with_pads = [s for s in sizes if s[0] >= 2]
+    report["nets"] = {"total": len(nets), "joining_two_or_more_pads": len(with_pads),
+                      "largest_pad_counts": sorted((s[0] for s in sizes), reverse=True)[:10]}
+    report["pad_offset_mm"] = {"median": float(np.median(offsets)) if offsets else None,
+                               "p90": float(np.percentile(offsets, 90)) if offsets else None}
+    report["placed"] = placed
+    board.BuildConnectivity()
+    pcbnew.SaveBoard(args.out, board)
+
+    # the scans, as reference images on their own layers (not plotted)
+    if args.images:
+        ppm = args.image_px_per_mm or [252.2]
+        ppm = ppm * 2 if len(ppm) == 1 else ppm
+        xs = [x for x, _ in outline]
+        ys = [y for _, y in outline]
+        box = (min(xs) - 3, min(ys) - 3, max(xs) + 3, max(ys) + 3)
+        blocks = []
+        for (side, path), k, layer in zip((("front", args.images[0]), ("back", args.images[1])), ppm,
+                                          ("User.1", "User.2")):
+            png, cx, cy = scan_png(path, k, to_board[side], box, args.image_um)
+            blocks.append(image_block(png, cx, cy, args.image_um, layer))
+        text = open(args.out).read().rstrip()
+        assert text.endswith(")")
+        open(args.out, "w").write(text[:-1] + "\n" + "\n".join(blocks) + "\n)\n")
+
+    if args.report:
+        json.dump(report, open(args.report, "w"), indent=1)
+    print(json.dumps(report, indent=1))
+    print(f"-> {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,34 @@
+# docs
+
+Notes, research and pictures that go with [boardscan](../README.md). The main README covers
+what you need and how to run a scan; these go deeper.
+
+## The machine
+
+- [machine.md](machine.md): the Genmitsu 3030-PROVer MAX, its spec sheet, factory GRBL settings (`$$`) and firmware quirks.
+
+## From scans to a board model
+
+- [`tools/board2kicad.py`](../tools/board2kicad.py) puts what the three tools below find into one KiCad board: outline, holes and vias, parts as footprints, both outer copper layers joined into nets, and both scans as reference images.
+
+- `registration.md`: registering the two sides of the board, holes and vias. *In progress (night of 2026-12-16).*
+- `parts.md`: finding parts and footprints. *In progress (night of 2026-12-16).*
+- `copper.md`: outer copper traces. *In progress (night of 2026-12-16).*
+
+## Research
+
+- [research/prior-art.md](research/prior-art.md): existing CNC and microscope scanning projects, tile stitchers and focus-stacking tools, and what they could replace here.
+- [research/image-quality.md](research/image-quality.md): measuring image quality, removing dust, sharpening at f/15 effective, and seamless gigapixel mosaics.
+- [research/pcb-reverse-engineering.md](research/pcb-reverse-engineering.md): from board scans to KiCad, the tools, papers and what is realistic for a graphics card.
+- [research/stylus-finger.md](research/stylus-finger.md): an idea for a spring-mounted stylus on the CNC that taps and scrolls a touchscreen.
+
+## Log
+
+- [log/2026-12-15-image-quality.md](log/2026-12-15-image-quality.md): a night of image-quality work on the back-side scan (brightness steps, overlap, focus-stack, dust, colour, sharpening), with measurements.
+
+## Pictures
+
+- [board.jpg](board.jpg): the stitched back of the sample graphics card on a plain grey background (top of the main README).
+- [board_front.jpg](board_front.jpg): its front, the same way.
+- [focus_stack.jpg](focus_stack.jpg): the same capacitor from one focus height and from a 4-height focus stack (main README).
+- [img/](img/): pictures for the notes; `log_2026-12-15_*.jpg` belong to the 2026-12-15 log.
