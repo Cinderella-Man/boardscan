@@ -379,7 +379,17 @@ venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers
   much more cleanly than one side lamp.
 - **What it isn't.** It is a first step toward tracing a board, not a schematic. A scan shows
   the two outer layers only, and nothing under parts; inner layers, buried vias and
-  connections under BGAs can't be photographed. Footprints and nets are not extracted yet.
+  connections under BGAs can't be photographed.
+
+**7b. Both sides, parts and nets.** `scan2kicad.py` handles one side at a time.
+`board2kicad.py` puts both sides into one board: the outline and holes, the back mirrored onto
+the front, every part as a footprint from KiCad's library, the copper of both outer layers with
+the vias, and nets joined from whatever touches. `board2sch.py` then makes a first schematic,
+each part as a symbol and each connected pin labelled with its net. Their inputs come from
+`register_sides.py`/`find_holes.py`, `find_parts.py` and `find_copper.py`. How it all fits, how
+to run it and how far it got on the sample card is in [docs/kicad.md](docs/kicad.md). In short:
+the parts and their footprints come out well, while the nets stay small pieces, because copper
+pours don't show through black solder mask and traces vanish under parts and into vias.
 
 ## Notes
 

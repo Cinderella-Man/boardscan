@@ -9,7 +9,7 @@ what you need and how to run a scan; these go deeper.
 
 ## From scans to a board model
 
-- [`tools/board2kicad.py`](../tools/board2kicad.py) puts what the three tools below find into one KiCad board: outline, holes and vias, parts as footprints, both outer copper layers joined into nets, and both scans as reference images.
+- [kicad.md](kicad.md): from the scans to one KiCad board and a first schematic (`board2kicad.py`, `board2sch.py`), with what the copper can and can't tell, and inferred connections.
 
 - `registration.md`: registering the two sides of the board, holes and vias. *In progress (night of 2026-12-16).*
 - `parts.md`: finding parts and footprints. *In progress (night of 2026-12-16).*
