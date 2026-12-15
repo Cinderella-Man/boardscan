@@ -50,6 +50,13 @@ make && sudo make install
 `stack.py` uses it when it is on the PATH, and Hugin's `align_image_stack` with `enfuse`
 otherwise.
 
+The finishing tools (`tone_flat.py`, `wb.py`, `clean.py`, `defringe.py`, `sharpen.py`,
+`background.py`) and the measuring tools (`quality.py`, `lens_test.py`) also need:
+
+```bash
+sudo apt install python3-scipy python3-skimage python3-opencv
+```
+
 Optional, for full-resolution output: [openflexure-stitching](https://gitlab.com/openflexure/openflexure-stitching)
 in a virtualenv. On Ubuntu 26.04 it also needed `python3-venv` and `libvips42t64` from apt.
 
@@ -136,29 +143,44 @@ that the machine reaches both ends.
 ever moves up from there, and comes back down before each XY move.
 
 ```bash
-tools/grid_shoot.py shoot --dx -197 --dy 92 --out scans/card --shutter 1.3 --aperture 16 \
-    --stack 1,1.75,2.5,3.25
+tools/grid_shoot.py shoot --start X Y --dx DX --dy DY --overlap 0.5 --out scans/card \
+    --shutter 0.3 --aperture 8 --stack 0,0.4,0.8,1.2,1.6,2,2.4,2.8,3.2,3.6
 ```
+
+f/8 with 0.4 mm steps is the sharpest setting found (see Notes). The 50 % overlap is there
+because the kit lens on tubes is much softer towards the corners: with it, the stitch uses
+only the sharper central half of each photo. With a lens that is sharp to the corners, the
+default 30 % is enough and the scan takes half as long.
 
 Ctrl-C sends a feed hold. `--resume` skips positions already on disk, and `--only r07_c05,...`
 shoots just those. To choose the stack heights, first shoot one position with tall parts at
 `--stack 0,0.5,1,...,5`, and look at which heights the board and the tallest parts are sharp.
 
-**6. Merge and stitch.**
+**6. Merge, even out, clean, stitch.** Every step writes a new folder, so any of them can be
+skipped or compared with the one before:
 
 ```bash
-tools/stack.py scans/card --jobs 3                   # one sharp photo per position
-tools/mosaic.py scans/card --scale 4 --overview 3000 # mosaic.jpg + labelled overview
+tools/stack.py scans/card                              # one sharp photo per position
+tools/mosaic.py scans/card --scale 4                   # where every photo goes (mosaic.json)
+tools/tone_flat.py fit scans/card                      # brightness model, from the overlaps
+tools/tone_flat.py apply scans/card scans/card-1
+tools/wb.py scans/card-1 scans/card-2                  # white balance from white print and bed
+tools/clean.py scans/card-2 scans/card-3 --review scans/card-review   # dust specks
+tools/defringe.py scans/card-3 scans/card-4            # colour fringes along white print
+tools/sharpen.py scans/card-4 scans/card-5             # optional: light deconvolution
+tools/mosaic.py scans/card-5 --scale 4 --overview 3000 # mosaic.jpg + labelled overview
+tools/background.py scans/card-5/mosaic.jpg card.jpg   # overview on a plain background
 ```
 
-To even out the brightness across each photo (see Notes), measure the falloff from the
-first mosaic's overlaps, apply it, and stitch again:
-
-```bash
-tools/vignette.py measure scans/card
-tools/vignette.py apply scans/card scans/card-flat
-tools/mosaic.py scans/card-flat --scale 4 --overview 3000
-```
+- `tone_flat.py` evens out the brightness of the photos so the seams don't show. It fits,
+  from the overlaps, a correction that depends on both the place in the frame and the pixel's
+  own value, because on JPEGs the same darkening needs a different correction for dark and
+  bright surfaces (see Notes). `vignette.py` is the older, simpler version with one factor per
+  place in the frame; it is still fine for linear (RAW) images.
+- `clean.py` only removes small, roughly round bright specks on the solder mask. Look at a few
+  of its `--review` images (removed specks in red, untouched areas dimmed) before trusting it
+  on a new board.
+- `sharpen.py` is light on purpose; stronger settings bring up JPEG's block noise.
 
 For full resolution, use openflexure-stitching. With its virtualenv active, `ofs_prep.py`
 converts the scan and prints the command to run:
@@ -169,6 +191,14 @@ python tools/ofs_prep.py scans/card scans/card-ofs
 
 Its `--stitch_dzi` output opens in [tools/viewer.html](tools/viewer.html) (OpenSeadragon)
 from any HTTP server.
+
+**Measuring.** `tools/quality.py` puts numbers on a scan. `sharp` measures every 0.5 mm block
+that ends up in the stitch, `compare` two scans of the same board on the same board locations,
+`seams` the lightness steps where the stitch switches photos (CIE ΔL*, about 1 is just
+visible), `colour` the white balance of the white print and the bed, `noise` the noise in the
+smoothest areas. `tools/lens_test.py` compares lenses: it moves one flat spot of the board into
+the centre, the edges and the corners of the frame and reports how sharp each is relative to
+the centre, with a 100 % contact sheet.
 
 `tools/snap.sh` takes a single photo and prints a sharpness score, which helps when focusing.
 Set `BOARDSCAN_HOST` to run it from another computer over ssh.
@@ -238,11 +268,40 @@ there are no halos where tall parts meet the board. It took 12 s a stack against
 `align_image_stack` plus `enfuse`. It needs about 5 GB of memory per 24 MP stack of 9-10
 shots, so `stack.py` lowers `--jobs` to what fits in free memory.
 
+**The kit lens is 4-5x softer in the corners than in the centre.** Measured with the same
+spot of the board moved from the centre of the frame to a corner, at f/5.6, f/8 and f/11 alike
+(f/11 also loses about 40 % in the centre to diffraction). With 30 % overlap the stitch still
+used each photo out to 35 % of the frame from its centre. With 50 % only to 25 %, and the
+softest tenth of the stitched image became 37 % sharper.
+
+**The steps between photos came from the camera's tone curve.** `vignette.py` halved them, but
+almost half the seams still showed. Split by brightness, it under-corrected dark surfaces
+(-6.5 L*) and over-corrected bright ones (+5.2), with mid-tones right: on JPEGs no single factor
+per place in the frame can be right for both. `tone_flat.py` fits a correction that also
+depends on the pixel's value. Fitted without the seam lines and scored on them, the median step
+went from 1.6 to 0.37 ΔL* and stepped seams (above 2) from 46 % to 3 %.
+
+**Dust can be removed safely if the rules are strict.** The first versions also removed the
+lamp's reflection inside tented vias, the rims around via dimples, mask-opening edges and the
+edge of a copper pad. What works: only specks at most 0.12 mm across, roughly round, not
+strongly coloured, at least 10 px inside the solder mask and away from vias. A speck on the
+board shows up again in the neighbouring photo; 79 % of 56,209 detected specks did, so they are
+dust and not noise. Fibres need a different approach and are left alone.
+
 **Colour fringes did not go away with a lateral-colour correction.** Hugin's `tca_correct`
 measured red 0.04% smaller and blue 0.07% larger than green, consistently across tiles.
 Applying that with `fulla` did not reduce the colour along edges; applying it inverted made
 things much worse. The fringes come mostly from slightly out-of-focus edges in the stack and
-from JPEG storing colour at half resolution. Shooting RAW might help.
+from JPEG storing colour at half resolution. Shooting RAW might help. Focus-stacking each colour
+channel separately did not help either. `defringe.py` desaturates the two fringe colours
+(purple-blue and yellow-olive) in a narrow band at strong edges where the surroundings are
+neutral, which keeps copper and gold untouched; the colour along neutral edges dropped from 5.8
+to 1.0 (CIELAB chroma).
+
+**Sharpening has a hard limit here.** At f/15 effective, diffraction removes all detail above
+0.44 cycles/px. Richardson-Lucy deconvolution with the Airy pattern made fine detail 1.44x
+sharper (median over the card) at 1.6x the noise; clamping each pixel to its neighbourhood's
+original range stops the dark halos it otherwise leaves along white print.
 
 **openflexure-stitching** does the same alignment as `mosaic.py`, but better engineered. It
 rejects bad matches automatically, re-estimates the calibration, and writes gigapixel
@@ -252,6 +311,10 @@ R, G and B as separate pages.
 
 ## Not done yet
 
+- Removing fibres and grit larger than 0.12 mm, and only removing dust confirmed in two photos.
+- Light that moves with the camera, or a flat-field photo of a white card at every grid
+  position, to fix the brightness at the source.
+- A slanted-edge (razor blade) sharpness measurement on the CNC, in lp/mm.
 - Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
 - A `sweep` command that picks the focus height and stack offsets automatically.
 - `find` measures the outline along four lines through the start point; it could also

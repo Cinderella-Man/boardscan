@@ -6,34 +6,70 @@
 <title>Board Viewer</title>
 <!-- Zoomable viewer for a Deep Zoom (DZI) image, e.g. openflexure-stitching's --stitch_dzi
      output. Put this file in a folder served over HTTP and open
-     viewer.html?dzi=path/to/stitched.dzi (path relative to this page). Browsers block DZI
-     tiles over file://, so a quick local server works: python3 -m http.server -->
+       viewer.html?dzi=path/to/stitched.dzi
+     (path relative to this page). To compare two scans of the same board side by side, with
+     zoom and position kept in step:
+       viewer.html?dzi=before.dzi&compare=after.dzi
+     Browsers block DZI tiles over file://, so a quick local server works:
+     python3 -m http.server -->
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/openseadragon.min.js"></script>
 <style>
-  :root { --bg: #f4f4f2; --fg: #1d1d1b; --muted: #6b6b66; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #ecebe6; --muted: #9a9993; } }
+  :root { --bg: #f4f4f2; --fg: #1d1d1b; --muted: #6b6b66; --line: #d6d5cf; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --fg: #ecebe6; --muted: #9a9993; --line: #34332f; }
+  }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
                font: 14px/1.4 system-ui, sans-serif; }
   header { padding: 8px 16px; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
   header span { color: var(--muted); }
-  #view { position: absolute; top: 40px; bottom: 0; left: 0; right: 0; }
+  #views { position: absolute; top: 40px; bottom: 0; left: 0; right: 0; display: flex; }
+  .pane { position: relative; flex: 1; min-width: 0; }
+  .pane + .pane { border-left: 1px solid var(--line); }
+  .pane .label { position: absolute; z-index: 2; top: 6px; left: 8px; padding: 2px 6px;
+                 background: var(--bg); color: var(--fg); border-radius: 3px; opacity: 0.85; }
+  .pane .osd { position: absolute; inset: 0; }
 </style>
 </head>
 <body>
 <header><strong id="name">Board</strong><span>scroll to zoom, drag to pan</span></header>
-<div id="view"></div>
+<div id="views"></div>
 <script>
-  const dzi = new URLSearchParams(location.search).get("dzi");
-  document.getElementById("name").textContent = dzi || "Add ?dzi=path/to/image.dzi to the URL";
-  if (dzi) OpenSeadragon({
-    id: "view",
-    tileSources: dzi,
-    prefixUrl: "https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/images/",
-    showNavigator: true,
-    maxZoomPixelRatio: 4,
-    animationTime: 0.4,
+  const params = new URLSearchParams(location.search);
+  const sources = [params.get("dzi"), params.get("compare")].filter(Boolean);
+  document.getElementById("name").textContent =
+    sources.length ? sources.join("  |  ") : "Add ?dzi=path/to/image.dzi to the URL";
+
+  const viewers = sources.map((src, i) => {
+    const pane = document.createElement("div");
+    pane.className = "pane";
+    pane.innerHTML = `<div class="osd" id="osd${i}"></div>` +
+      (sources.length > 1 ? `<div class="label"></div>` : "");
+    document.getElementById("views").appendChild(pane);
+    if (sources.length > 1) pane.querySelector(".label").textContent = src;
+    return OpenSeadragon({
+      id: `osd${i}`,
+      tileSources: src,
+      prefixUrl: "https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/images/",
+      showNavigator: i === 0,
+      maxZoomPixelRatio: 4,
+      animationTime: 0.4,
+    });
   });
+
+  // Keep two viewers in step: whichever one moves, the other follows.
+  if (viewers.length === 2) {
+    let syncing = false;
+    const follow = (from, to) => () => {
+      if (syncing) return;
+      syncing = true;
+      to.viewport.zoomTo(from.viewport.getZoom(), null, true);
+      to.viewport.panTo(from.viewport.getCenter(), true);
+      syncing = false;
+    };
+    viewers[0].addHandler("viewport-change", follow(viewers[0], viewers[1]));
+    viewers[1].addHandler("viewport-change", follow(viewers[1], viewers[0]));
+  }
 </script>
 </body>
 </html>
