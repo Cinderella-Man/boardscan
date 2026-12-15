@@ -6,11 +6,12 @@ The CNC carries the camera over the board in a grid. At each position it takes a
 at different heights. Those are merged into one sharp photo, and all positions are stitched
 into a single image you can zoom into.
 
-![The back of a graphics card, stitched from 130 positions](docs/board.jpg)
+![The back of a graphics card, stitched from 224 positions](docs/board.jpg)
 
-The back of a graphics card, 202 × 95 mm: 130 positions, 4 heights each, stitched into
-13,917 × 6,949 px at quarter scale. The full-resolution image, 55,632 × 27,984 px
-(461 MB), is in [boardscan-images](https://github.com/Cinderella-Man/boardscan-images).
+The back of a graphics card, 200 × 111 mm: 224 positions, 10 heights each, evened out,
+cleaned of dust specks and stitched (the bare bed around it is replaced by plain grey here).
+The full-resolution image, 52,329 × 30,543 px (582 MB), and 100% crops are in
+[boardscan-images](https://github.com/Cinderella-Man/boardscan-images).
 
 ![The same capacitor from one focus height and from a 4-height focus stack](docs/focus_stack.jpg)
 
