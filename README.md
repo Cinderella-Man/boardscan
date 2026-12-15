@@ -293,7 +293,7 @@ JSON file next to the board. `--ocr` needs RapidOCR, best in a virtualenv of its
 
 ```bash
 python3 -m venv venv-ocr && venv-ocr/bin/pip install rapidocr onnxruntime
-venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers --ocr
+venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers --ocr --traces
 ```
 
 - **Scale.** `--um-per-px` is the mosaic's scale (4 x the tile scale for `mosaic.py`'s
@@ -305,7 +305,16 @@ venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers
   connector stands about 1 mm past the edge, so the outline is bigger than the machine's
   edge-to-edge size and fitting to it skews the scale by about 1 %. Both sides' fingers agree
   to 0.04 %. (Measured on the tilted mosaic the card looked 2.8 % too tall: a 1.2 degree
-  tilt adds about 4 mm to a 200 mm board's height.)
+  tilt adds about 4 mm to a 200 mm board's height.) The fingers are looked for on the board
+  only, as the gold band with the clearest 1 mm period, and a result more than 5 % from
+  `--um-per-px` is reported and ignored: on the white-balanced front the widest gold band
+  had been a yellowish strip of bed, which gave 0.88 mm.
+- **Which mosaic.** Board geometry differs between mosaics of the same photos, because each
+  stitch solves the photo positions again. On the sample card's front, at the fingers' scale,
+  `mosaic.py` on the merged (raw) photos came out 201.1 mm wide, openflexure's full-size
+  stitch 202.7 and `mosaic.py` on the finished photos 205.0, against 200.15 measured by the
+  machine. So build the KiCad board from the squared mosaic of the merged photos, and keep
+  the finished one for looking at.
 - **Reading designators.** RapidOCR runs PaddleOCR's PP-OCR models: a text detector finds
   each label as a whole line, a recogniser reads it, and a small classifier turns upside-down
   text. Each 2000 px tile is read as it is and turned 90 degrees, for labels printed across.
@@ -321,9 +330,19 @@ venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers
   read texture as text ("C4" on traces), and confused RS10 with R510. RapidOCR's remaining
   errors are mostly labels cut short ("C319" for C3197) and the odd wrong digit ("C2227" for
   C3227), so treat the designators as a draft to check.
+- **Traces** (`--traces`). Under black solder mask a trace isn't a different colour; it is a
+  bump of about 0.03 mm in the mask, and its top catches the side lamp as a narrow bright
+  band. A ridge filter for each routing angle (0, 45, 90, 135 degrees), long along the line
+  so grain and dust average out, brings the bands out; the strongest pixel across each band
+  is its centre line, small gaps are bridged along the line, and anything near silkscreen,
+  pads or parts is left out. On a bundle of the sample card's front it drew almost every
+  trace, at 16 µm/px better than at 8 (223 against 129 mm of a patch), and nothing on dust,
+  fibres or silkscreen. They go in as unconnected tracks (no nets), 0.1 mm wide: traces seen
+  in the scan, not checked wiring. Light from four sides (photometric stereo) would show them
+  much more cleanly than one side lamp.
 - **What it isn't.** It is a first step toward tracing a board, not a schematic. A scan shows
-  the two outer layers only; inner layers, buried vias and connections under BGAs can't be
-  photographed. Footprints, tracks and nets are not extracted yet.
+  the two outer layers only, and nothing under parts; inner layers, buried vias and
+  connections under BGAs can't be photographed. Footprints and nets are not extracted yet.
 
 ## Notes
 
@@ -445,7 +464,7 @@ R, G and B as separate pages.
 - Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
 - Picking `--z0` for `map` automatically (it is still read off a quick sweep by hand).
 - In `scan2kicad.py`: both sides in one board (the two scans registered on the fingers and
-  through-holes first), footprints at the detected parts, and copper and vias.
+  through-holes first), footprints at the detected parts, vias, and joining traces into nets.
 - `find` measures the outline along four lines through the start point; it could also
   trace the outline and skip grid positions that would show only bed.
 - Approaching every position from the same direction, to cancel backlash.

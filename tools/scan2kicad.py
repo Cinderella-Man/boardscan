@@ -2,7 +2,7 @@
 """Turn the stitched scan of one side of a board into a KiCad board file to work on.
 
   scan2kicad.py MOSAIC_JPG OUT.kicad_pcb [--side front|back] [--um-per-px 4.011 | --fingers]
-                [--underlay-um 40] [--ocr] [--review REVIEW_JPG]
+                [--underlay-um 40] [--ocr] [--traces] [--review REVIEW_JPG]
 
 What goes into the board:
 - the board outline on Edge.Cuts, where the board ends and the bare bed begins;
@@ -10,7 +10,9 @@ What goes into the board:
 - the scan itself at true size, as a reference image (KiCad 7 and later) on a layer of its
   own called Scan (User.1), mirrored for the back side, so it can be traced over;
 - with --ocr, every reference designator (C162, L4, Q564 ...) that RapidOCR can read in the
-  silkscreen, as text on F.Fab (B.Fab for the back), where it is printed.
+  silkscreen, as text on F.Fab (B.Fab for the back), where it is printed;
+- with --traces, the copper traces that show through the solder mask, as unconnected tracks
+  on F.Cu (B.Cu for the back). Only the outer layers can be seen, and not under parts.
 A JSON file next to the board keeps everything found, in board millimetres.
 
 The board file is written directly as s-expressions, so KiCad isn't needed to run this. It
@@ -45,36 +47,42 @@ KICAD_DEFAULT_PPI = 300               # KiCad's size for an image without resolu
 
 
 # ---------------------------------------------------------------- scale from the fingers
-def finger_pitch_px(rgb, nominal_px):
-    """Pitch of the PCIe card-edge fingers in pixels of `rgb`, from the strongest period near
-    1 mm (`nominal_px`) along the long gold band. None if no horizontal band is found."""
+def _band_period(L, box, nominal_px):
+    """Strongest period near `nominal_px` along a horizontal band of L -> (period px, strength:
+    the peak against the median of the searched part of the spectrum)."""
+    x, y, w, h = box
+    prof = L[y + h // 4: y + 3 * h // 4, x: x + w].mean(axis=0)
+    prof = prof - cv2.blur(prof[None], (int(nominal_px * 3) | 1, 1))[0]
+    prof = prof * np.hanning(len(prof))
+    n_fft = 1 << int(math.ceil(math.log2(len(prof) * 8)))
+    spec = np.abs(np.fft.rfft(prof, n_fft))
+    freqs = np.fft.rfftfreq(n_fft)                         # cycles per pixel
+    sel = np.flatnonzero((freqs > 1 / (nominal_px * 1.25)) & (freqs < 1 / (nominal_px * 0.8)))
+    i = sel[np.argmax(spec[sel])]
+    a_, b_, c_ = spec[i - 1], spec[i], spec[i + 1]           # parabola through the peak
+    shift = 0.5 * (a_ - c_) / (a_ - 2 * b_ + c_) if (a_ - 2 * b_ + c_) else 0.0
+    f = freqs[i] + shift * (freqs[1] - freqs[0])
+    return 1 / f, spec[i] / (np.median(spec[sel]) + 1e-9)
+
+
+def finger_pitch_px(rgb, nominal_px, card):
+    """Pitch of the PCIe card-edge fingers in pixels of `rgb`: of the long gold bands on the
+    board (`card`), the one with the clearest period near 1 mm (`nominal_px`). None if there
+    is none. (Taking the widest band picked a yellowish strip of bed on a white-balanced scan.)"""
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     L, a, b = lab[..., 0] * 100 / 255, lab[..., 1] - 128, lab[..., 2] - 128
-    gold = ((b > 22) & (L > 35) & (a > -15) & (a < 35)).astype(np.uint8)
+    gold = ((b > 22) & (L > 35) & (a > -15) & (a < 35) & (card > 0)).astype(np.uint8)
     k = max(3, int(nominal_px * 0.6) | 1)
     band = cv2.morphologyEx(gold, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
     n, lab_, st, _ = cv2.connectedComponentsWithStats(band, 8)
     best = None
     for i in range(1, n):
         x, y, w, h, area = st[i]
-        if w > 40 * nominal_px and w > 4 * h and (best is None or w > st[best][2]):
-            best = i
-    if best is None:
-        return None
-    x, y, w, h, _ = st[best]
-    rows = L[y + h // 4: y + 3 * h // 4, x: x + w]
-    prof = rows.mean(axis=0)
-    prof = prof - cv2.blur(prof[None], (int(nominal_px * 3) | 1, 1))[0]
-    prof = prof * np.hanning(len(prof))
-    n_fft = 1 << int(math.ceil(math.log2(len(prof) * 8)))
-    spec = np.abs(np.fft.rfft(prof, n_fft))
-    freqs = np.fft.rfftfreq(n_fft)                         # cycles per pixel
-    sel = (freqs > 1 / (nominal_px * 1.25)) & (freqs < 1 / (nominal_px * 0.8))
-    i = np.flatnonzero(sel)[np.argmax(spec[sel])]
-    a_, b_, c_ = spec[i - 1], spec[i], spec[i + 1]           # parabola through the peak
-    shift = 0.5 * (a_ - c_) / (a_ - 2 * b_ + c_) if (a_ - 2 * b_ + c_) else 0.0
-    f = freqs[i] + shift * (freqs[1] - freqs[0])
-    return 1 / f, (x, y, w, h)
+        if w > 40 * nominal_px and w > 4 * h:
+            period, strength = _band_period(L, (x, y, w, h), nominal_px)
+            if best is None or strength > best[1]:
+                best = (period, strength, (x, y, w, h))
+    return None if best is None else (best[0], best[2])
 
 
 # ---------------------------------------------------------------- outline and holes
@@ -186,6 +194,99 @@ def find_designators(rgb, px_mm, tile=2000, overlap=300, min_score=0.6):
     return kept
 
 
+# ---------------------------------------------------------------- traces
+ROUTING_DEG = (0, 45, 90, 135)          # boards are routed almost only at these angles
+LO_MAD, HI_MAD = 6.0, 12.0              # trace levels: median + this many spreads (see find_traces)
+MIN_TRACE_MM = 1.0                      # shorter lines are dropped as noise
+
+
+def _ridge_kernel(deg, s_across, s_along):
+    """Bright thin line along `deg`: minus the second derivative of a Gaussian across it,
+    times a long Gaussian along it, so grain and dust, which run any way, average out."""
+    r = int(3 * s_along)
+    y, x = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    u, v = x * c + y * s, -x * s + y * c                    # along, across
+    k = (1 - v ** 2 / s_across ** 2) * np.exp(-v ** 2 / (2 * s_across ** 2) - u ** 2 / (2 * s_along ** 2))
+    return (k - k.mean()) / np.abs(k).sum()
+
+
+def find_traces(rgb, px_mm, where):
+    """Copper traces under the solder mask, as centre lines: [array of (x, y) px] in pixels
+    of `rgb` (best at about 16 µm/px), searched only where `where` is true.
+
+    Under black mask a trace isn't a different colour; it is a bump of about 0.03 mm in the
+    mask, and the top of it catches the side lamp as a narrow bright band. A ridge filter for
+    each routing angle brings the bands out, the strongest pixel across each band is its
+    centre, and small gaps are bridged along the trace's own direction. On a bundle of the
+    sample card this drew almost every visible trace and nothing on dust, fibres, silkscreen
+    or parts. What it can't see: traces under parts, and the inner layers."""
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L, chroma = lab[..., 0] * 100 / 255, np.hypot(lab[..., 1] - 128, lab[..., 2] - 128)
+    # only on solder mask: dark and colourless around (a trace's band averages away), and not
+    # near anything as bright as silkscreen, pads or parts. Textured surfaces that aren't
+    # mask (the GPU package, brushed capacitor tops) otherwise gave short false lines.
+    k = int(0.15 * px_mm) | 1
+    near_bright = cv2.dilate((L > 62).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    s = 0.3 * px_mm
+    mask = (cv2.GaussianBlur(L, (0, 0), s) < 35) & (cv2.GaussianBlur(chroma, (0, 0), s) < 15)
+    where = where & mask & ~near_bright
+    d = g - cv2.GaussianBlur(g, (0, 0), 0.4 * px_mm)
+    local = d / (np.sqrt(cv2.GaussianBlur(d * d, (0, 0), 0.4 * px_mm)) + 1e-3)
+    s_across, s_along = 0.02 * px_mm + 0.3, 0.25 * px_mm
+    resp = np.stack([cv2.filter2D(local, cv2.CV_32F, _ridge_kernel(a, s_across, s_along))
+                     for a in ROUTING_DEG])
+    best, ang = resp.max(axis=0), resp.argmax(axis=0)
+    del resp
+    best[~where] = 0
+    # the centre of a band: at least as strong as both neighbours across its direction
+    centre = np.zeros(best.shape, bool)
+    for i, a in enumerate(ROUTING_DEG):
+        dx, dy = round(-math.sin(math.radians(a))), round(math.cos(math.radians(a)))
+        n1 = np.roll(best, (dy, dx), axis=(0, 1))
+        n2 = np.roll(best, (-dy, -dx), axis=(0, 1))
+        centre |= (ang == i) & (best >= n1) & (best >= n2)
+    # hysteresis: weak centre pixels count if their line also has strong ones. The levels
+    # come from how strong the filter's answer is on plain mask (median and spread over
+    # centre pixels), not from percentiles, which let noise through where there are no traces.
+    vals = best[where & centre]
+    if vals.size < 100:
+        return []
+    med = np.median(vals)
+    mad = np.median(np.abs(vals - med)) + 1e-9
+    lo, hi = med + LO_MAD * mad, med + HI_MAD * mad
+    weak = (centre & (best > lo)).astype(np.uint8)
+    n, lab = cv2.connectedComponents(weak, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(lab[centre & (best > hi)])] = True
+    keep[0] = False
+    line = keep[lab]
+    # bridge small gaps along each line's own direction
+    reach = int(0.3 * px_mm) | 1
+    joined = np.zeros(line.shape, bool)
+    for i, a in enumerate(ROUTING_DEG):
+        ker = np.zeros((reach, reach), np.uint8)
+        c = reach // 2
+        for j in range(-c, c + 1):
+            ker[int(round(c + j * math.sin(math.radians(a)))), int(round(c + j * math.cos(math.radians(a))))] = 1
+        joined |= cv2.morphologyEx((line & (ang == i)).astype(np.uint8), cv2.MORPH_CLOSE, ker) > 0
+    n, lab, st, _ = cv2.connectedComponentsWithStats(joined.astype(np.uint8), connectivity=8)
+    polys = []
+    for i in range(1, n):
+        x, y, w, h, area = st[i]
+        if area < MIN_TRACE_MM * px_mm:                    # too short: noise
+            continue
+        comp = (lab[y: y + h, x: x + w] == i).astype(np.uint8)        # just its own box
+        cs, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE, offset=(int(x), int(y)))
+        c = max(cs, key=len)[:, 0, :]
+        half = c[: len(c) // 2 + 1]                        # a thin line's contour runs out and back
+        path = np.sum(np.hypot(*np.diff(half, axis=0).T))
+        if path and np.hypot(*(half[-1] - half[0])) / path > 0.5:   # curly: a fibre, not a trace
+            polys.append(cv2.approxPolyDP(half.reshape(-1, 1, 2), 0.03 * px_mm, False)[:, 0, :])
+    return polys
+
+
 # ---------------------------------------------------------------- KiCad file
 LAYERS = """  (layers
     (0 "F.Cu" signal) (31 "B.Cu" signal)
@@ -206,10 +307,11 @@ def uid():
     return str(uuid.uuid4())
 
 
-def write_board(path, outline, holes, texts, image, side):
-    """outline [(x, y)], holes [(cx, cy, r)], texts [(text, x, y, angle, size)] in board mm;
-    image (png_bytes, cx, cy, scale) or None."""
+def write_board(path, outline, holes, texts, image, side, traces=(), trace_width=0.1):
+    """outline [(x, y)], holes [(cx, cy, r)], texts [(text, x, y, angle, size)], traces
+    [[(x, y), ...]] in board mm; image (png_bytes, cx, cy, scale) or None."""
     fab = "F.Fab" if side == "front" else "B.Fab"
+    copper = "F.Cu" if side == "front" else "B.Cu"
     mirror = "" if side == "front" else " (justify mirror)"
     out = ['(kicad_pcb (version 20240108) (generator "boardscan")',
            "  (general (thickness 1.6))", '  (paper "A4")', LAYERS,
@@ -233,6 +335,11 @@ def write_board(path, outline, holes, texts, image, side):
         out.append(f'  (gr_text "{text}" (at {x:.4f} {y:.4f} {ang:g}) (layer "{fab}") '
                    f'(uuid "{uid()}") (effects (font (size {size:.2f} {size:.2f}) '
                    f'(thickness {size * 0.15:.3f})){mirror}))')
+    # traces seen in the scan, as unconnected copper tracks (net 0)
+    for poly in traces:
+        for (x1, y1), (x2, y2) in zip(poly[:-1], poly[1:]):
+            out.append(f'  (segment (start {x1:.4f} {y1:.4f}) (end {x2:.4f} {y2:.4f}) '
+                       f'(width {trace_width:g}) (layer "{copper}") (net 0) (uuid "{uid()}"))')
     out.append(")")
     with open(path, "w") as f:
         f.write("\n".join(out) + "\n")
@@ -256,6 +363,9 @@ def main():
                    help="resolution of the embedded scan, µm per pixel (default 40; 0 = none)")
     p.add_argument("--ocr", action="store_true",
                    help="read reference designators (needs: pip install rapidocr onnxruntime)")
+    p.add_argument("--traces", action="store_true",
+                   help="draw the copper traces visible under the mask, as unconnected tracks "
+                        "on F.Cu (B.Cu for the back)")
     p.add_argument("--review", help="write a picture of what was found")
     args = p.parse_args()
 
@@ -263,19 +373,22 @@ def main():
     # mosaic's own scale (a full-size openflexure stitch, or mosaic.py's at --scale 4).
     um = args.um_per_px
     small, f8 = load_reduced(args.mosaic, max(1, round(32 / um)))
-    fp = finger_pitch_px(small, 1000 / (um * f8))
+    outline, holes, card = outline_and_holes(small, um * f8 / 1000)
+    H, W = card.shape
+    fp = finger_pitch_px(small, 1000 / (um * f8), card)
     if fp:
         um_fingers = 1000 / (fp[0] * f8)
+        off = um_fingers / args.um_per_px - 1
         print(f"PCIe fingers: pitch {fp[0] * f8:.1f} px of the mosaic -> {um_fingers:.4f} µm/px "
-              f"({um_fingers / args.um_per_px - 1:+.2%} against --um-per-px)")
-        if args.fingers:
+              f"({off:+.2%} against --um-per-px)")
+        if abs(off) > 0.05:                                 # they agree within ~1.5 % when right
+            print("WARNING: that is too far from --um-per-px to trust; keeping --um-per-px.")
+        elif args.fingers:
             um = um_fingers
     elif args.fingers:
         sys.exit("--fingers: no PCIe finger band found; give --um-per-px instead.")
     mm_small = um * f8 / 1000                               # mm per pixel of `small`
 
-    outline, holes, card = outline_and_holes(small, mm_small)
-    H, W = card.shape
     tilt = board_angle(small)
     if abs(tilt) > 0.2:
         print(f"WARNING: the board is tilted {tilt:+.2f} degrees. Run square.py on the mosaic "
@@ -306,10 +419,21 @@ def main():
     holes_mm = [(*to_mm(cx, cy), r * mm_mean) for cx, cy, r in holes]
     w_mm, h_mm = (x_hi - x_lo) * mm_x, (y_hi - y_lo) * mm_y
 
-    texts, words = [], []
-    if args.ocr:
+    texts, words, traces_mm, trace_px = [], [], [], []
+    if args.ocr or args.traces:
         mid, f4 = load_reduced(args.mosaic, max(1, round(16 / um)))   # about 16 µm per pixel
         k = f8 / f4                                         # `mid` pixels per `small` pixel
+    if args.traces:
+        # on the board, a little inside its edge (the edge itself is a bright line)
+        inner = cv2.erode(card, np.ones((5, 5), np.uint8))
+        where = cv2.resize(inner, (mid.shape[1], mid.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        for poly in find_traces(mid, k / mm_mean, where):
+            pts = poly / k                                  # in `small` pixels
+            traces_mm.append([to_mm(x, y) for x, y in pts])
+            trace_px.append(pts)
+        length = sum(math.dist(a, b) for p in traces_mm for a, b in zip(p[:-1], p[1:]))
+        print(f"{len(traces_mm)} trace lines, {length:.0f} mm in total")
+    if args.ocr:
         found = find_designators(mid, k / mm_mean)
         for text, conf, x, y, ang, hpx in found:
             sx, sy = x / k, y / k                           # in `small` pixels
@@ -344,7 +468,7 @@ def main():
         print(f"underlay {under.shape[1]} x {under.shape[0]} px at {args.underlay_um:g} µm, "
               f"{len(image[0]) / 1e6:.1f} MB")
 
-    write_board(args.out, outline_mm, holes_mm, texts, image, args.side)
+    write_board(args.out, outline_mm, holes_mm, texts, image, args.side, traces_mm)
     review_pts = [w.pop("_small") for w in words]           # for the review picture only
     json.dump({"mosaic": os.path.abspath(args.mosaic), "side": args.side, "um_per_px": um,
                "tilt_deg": round(tilt, 3),
@@ -352,12 +476,15 @@ def main():
                "board_mm": [round(w_mm, 3), round(h_mm, 3)],
                "outline_mm": [[round(x, 3), round(y, 3)] for x, y in outline_mm],
                "holes_mm": [[round(x, 3), round(y, 3), round(2 * r, 3)] for x, y, r in holes_mm],
-               "designators": words}, open(os.path.splitext(args.out)[0] + ".json", "w"), indent=1)
+               "designators": words,
+               "traces_mm": [[[round(x, 3), round(y, 3)] for x, y in t] for t in traces_mm]},
+              open(os.path.splitext(args.out)[0] + ".json", "w"), indent=1)
     print(f"-> {args.out}")
 
     if args.review:
         rv = small.copy()
         cv2.polylines(rv, [outline.astype(np.int32)], True, (0, 255, 0), 3)
+        cv2.polylines(rv, [p.astype(np.int32) for p in trace_px], False, (255, 160, 0), 1)
         for cx, cy, r in holes:
             cv2.circle(rv, (int(cx), int(cy)), int(r), (0, 255, 255), 3)
         for w, (x, y) in zip(words, review_pts):
