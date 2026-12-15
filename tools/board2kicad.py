@@ -300,8 +300,8 @@ def join_nets(board, tracks, vias, pads, links=(), tol=0.02):
             lim = (w1 + w2) / 2 + tol
             return min(point_segment(x1, y1, u1, v1, u2, v2), point_segment(x2, y2, u1, v1, u2, v2),
                        point_segment(u1, v1, x1, y1, x2, y2), point_segment(u2, v2, x1, y1, x2, y2)) <= lim
-        if a[0] == "p" and b[0] == "p":
-            return False                       # pads join only through copper
+        if a[0] == b[0] and a[0] in "pv":
+            return False                       # pads and vias join only through copper
         if b[0] == "t":
             a, b = b, a
         if a[0] == "t":
@@ -396,6 +396,8 @@ def main():
     p.add_argument("--links", nargs="*", default=[],
                    help='JSON files of connections known another way: [{"name", "pins": [["L4", "1"], ...], '
                         '"why"}]; give inferred ones a name that says so, e.g. "VCORE (inferred)"')
+    p.add_argument("--no-copper-vias", action="store_true",
+                   help="don't add the vias find_copper.py found (they are added by default, as through vias)")
     p.add_argument("--report", help="write a JSON summary here")
     args = p.parse_args()
 
@@ -508,6 +510,32 @@ def main():
             x1, y1 = mm_of(pcbnew.VECTOR2I(bb.GetRight(), bb.GetBottom()))
             pads.append((pad, ["F.Cu", "B.Cu"], x0, y0, x1, y1, fp.GetReference(), "1"))
     report["holes"] = dict(counts)
+
+    # vias find_copper.py found on either side (all taken as through vias: a two-layer model
+    # can't tell where an inner-layer route goes), skipping any within 0.15 mm of one we have
+    if not args.no_copper_vias:
+        have = {(round(x / 0.15), round(y / 0.15)) for _, x, y, _ in vias}
+        added = 0
+        for path in args.copper:
+            cj = json.load(open(path))
+            tb = to_board[cj["side"]]
+            for v in cj.get("vias", []):
+                x, y = tb(v["x_mm"], v["y_mm"])
+                key = (round(x / 0.15), round(y / 0.15))
+                if any((key[0] + i, key[1] + j) in have for i in (-1, 0, 1) for j in (-1, 0, 1)):
+                    continue
+                have.add(key)
+                d = float(v.get("d_mm") or 0.4)
+                via = pcbnew.PCB_VIA(board)
+                via.SetPosition(vec(x, y))
+                size = max(d, 0.35)
+                via.SetWidth(int(size * MM))
+                via.SetDrill(int(max(0.15, size * 0.5) * MM))
+                via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+                board.Add(via)
+                vias.append((via, x, y, size / 2))
+                added += 1
+        report["copper_vias_added"] = added
 
     # copper
     tracks = []
