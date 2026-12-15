@@ -69,6 +69,23 @@ ignores both. `--port` (or `BOARDSCAN_PORT`) selects the serial port, `/dev/ttyU
 default. Only one program can own the port, so disconnect your G-code sender (CNCjs etc.)
 first.
 
+**0. Before anything else: make it physically impossible to drive the lens into the board.**
+**Mount the camera, lens and tubes so that even at the lowest point the Z axis can reach, the
+front of the lens stays above the board and every tall part on it.** Don't leave this to
+software. The scripts never go below the heights you give them, but a wrong number, a typo
+in a Z value, a jog in your G-code sender or a firmware quirk can still drive Z down. At 1:1
+the lens works only a few centimetres above the board, and Z will crush it without noticing.
+
+To check, take the board out and jog Z slowly down over bare bed, as far as it goes. If the
+lens gets close to the bed on the way, stop: it is already mounted too low. Otherwise
+measure from the front of the lens to the bed at the bottom. That gap must be more than the
+board's thickness plus its tallest part (capacitors, connectors, headers, the I/O bracket)
+plus a few mm. If it isn't, mount the camera higher, or fit a stop block that keeps the Z
+carriage from going lower. Then check that Z still comes down far enough for the board to be
+sharp. That only works if the lens's working distance (from its front to the plane in focus)
+is larger than the tallest part. If it isn't, no setup makes the scan safe: use a lens with
+more working distance, or fewer extension tubes.
+
 **1. Set up the camera.** Mode dial on M, lens on MF, stabiliser off, auto power-off
 disabled, Wi-Fi off (on Canon bodies, USB control can be blocked while Wi-Fi is on).
 Autofocus can't lock through extension tubes, and the camera won't fire while it's trying.
@@ -157,6 +174,38 @@ default 30 % is enough and the scan takes half as long.
 Ctrl-C sends a feed hold. `--resume` skips positions already on disk, and `--only r07_c05,...`
 shoots just those. To choose the stack heights, first shoot one position with tall parts at
 `--stack 0,0.5,1,...,5`, and look at which heights the board and the tallest parts are sharp.
+
+**5b. Boards with tall parts.** A fixed stack climbs as high as the tallest part at every
+position: one 10 mm connector means 30 heights everywhere instead of 10. Instead, map the
+board first, then give each position only the heights it needs:
+
+```bash
+tools/grid_shoot.py map --start X Y --dx DX --dy DY --out scans/card-map --z0 Z
+tools/stackplan.py scans/card-map --start X Y --dx DX --dy DY --overlap 0.5
+tools/grid_shoot.py shoot --start X Y --dx DX --dy DY --overlap 0.5 --out scans/card \
+    --shutter 0.3 --aperture 8 --stack-plan scans/card-map/plan.json
+```
+
+- `map` sweeps Z through 16 mm (`--top`) in 1 mm steps at every position of a
+  30 %-overlap grid, in live view, and records how sharp each block of about 1 mm is at each
+  height. That takes about 20 s a position. `--z0` is the bottom of the sweep: about 1.5 mm
+  below where the board is sharp.
+- `stackplan.py` places those blocks on the bed. It gives each photo the 0.4 mm steps from
+  the lowest to the highest height that is sharp in its own part of the stitch: the area
+  nearer its centre than any other photo's, plus 1 mm. Flat board gets a handful of shots;
+  only photos with a tall part in their own part climb all the way. It prints the shots per
+  photo and the time, and writes `overview.jpg` and `heights.jpg` (coloured by height) next
+  to the map.
+- **This relies on step 0.** In `map`, and in `shoot` with a plan, the camera moves
+  sideways at whatever height the last stack ended on, and goes back down to z0 at the next
+  position, right beside the tall parts. `--lens-gap` (from the front of the lens to the
+  plane in focus, measured while the board is sharp) adds a software check on top: `map`
+  then refuses a gap smaller than `--top` + 2 mm, and `stackplan.py` marks the plan unsafe,
+  which `shoot` refuses, unless the gap clears the tallest part found by 2 mm. It can't see
+  a part taller than the map reaches, which is why step 0 comes first.
+- Each photo's stack is continuous. Shooting only around the board and around a connector's
+  top (`stackplan.py --fill 0`) left flat surfaces as sharp as the full climb, but the pins
+  and solder beside the connector, which slope through the skipped heights, merged blotchy.
 
 **6. Merge, even out, clean, stitch.** Every step writes a new folder, so any of them can be
 skipped or compared with the one before:
@@ -267,8 +316,10 @@ shading changes from one position to the next.
 sample card came out sharper in 99 % of its 1 mm cells, by a median 1.21x (1.7x in the best
 tenth), and the softest tenth of the stitched image 1.8x sharper. Noise stayed the same, and
 there are no halos where tall parts meet the board. It took 12 s a stack against 45-50 s for
-`align_image_stack` plus `enfuse`. It needs about 5 GB of memory per 24 MP stack of 9-10
-shots, so `stack.py` lowers `--jobs` to what fits in free memory.
+`align_image_stack` plus `enfuse`. It needs up to 5 GB of memory per 24 MP stack of 9-10
+shots, so `stack.py` starts a merge only when its stack fits in what the running merges
+leave of the free memory. With per-photo stacks (step 5b), the small ones then merge side by
+side while a 35-shot stack runs alone.
 
 **The kit lens is 4-5x softer in the corners than in the centre.** Measured with the same
 spot of the board moved from the centre of the frame to a corner, at f/5.6, f/8 and f/11 alike
@@ -318,7 +369,7 @@ R, G and B as separate pages.
   position, to fix the brightness at the source.
 - A slanted-edge (razor blade) sharpness measurement on the CNC, in lp/mm.
 - Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
-- A `sweep` command that picks the focus height and stack offsets automatically.
+- Picking `--z0` for `map` automatically (it is still read off a quick sweep by hand).
 - `find` measures the outline along four lines through the start point; it could also
   trace the outline and skip grid positions that would show only bed.
 - Approaching every position from the same direction, to cancel backlash.

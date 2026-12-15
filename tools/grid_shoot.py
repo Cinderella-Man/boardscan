@@ -20,6 +20,15 @@ alarm and stops on any error. Ctrl-C sends a feed hold (`!`).
   grid_shoot.py edge  --at X Y --dir x+         step from the bed toward the board, report its edge
   grid_shoot.py find                            from anywhere over the board: find all four edges
   grid_shoot.py shoot --dx 250 --dy -95 --out DIR [--stack 0,0.75,1.5] [--only r07_c05,...]
+  grid_shoot.py map   --dx 250 --dy -95 --out DIR --z0 Z [--top 16] [--lens-gap MM]
+                                                live-view focus sweeps: what is sharp at which height
+  grid_shoot.py shoot --dx 250 --dy -95 --out DIR --stack-plan plan.json
+                                                per-tile stacks from stackplan.py
+
+With --stack-plan, and during map, Z can also come back down to z0 at the next position, and
+XY moves happen at the height the last stack ended on, right beside tall parts. Both rely on
+the rig making it physically impossible for Z to reach the board (README step 0). A measured
+--lens-gap (front of the lens to the plane in focus) adds a software check on top.
 """
 import argparse, json, math, os, re, signal, sys, time
 
@@ -604,10 +613,105 @@ def cmd_find(args):
           f"  grid_shoot.py shoot {grid} --out DIR ...")
 
 
+# ---------------------------------------------------------------- height map
+MAP_BLOCKS = (16, 24)      # rows x columns of a live-view frame: blocks of about 1 x 1 mm
+
+
+def block_sharpness(im, blocks=MAP_BLOCKS):
+    """Mean absolute Laplacian of each block of a frame, as a rows x columns array. Only
+    compared between heights of the same block, so its scale doesn't matter."""
+    import numpy as np
+    a = np.asarray(im.convert("L"), dtype=np.float32)
+    lap = np.zeros_like(a)
+    lap[1:-1, 1:-1] = np.abs(4 * a[1:-1, 1:-1] - a[:-2, 1:-1] - a[2:, 1:-1]
+                             - a[1:-1, :-2] - a[1:-1, 2:])
+    by, bx = blocks
+    h, w = a.shape
+    return lap[: h // by * by, : w // bx * bx].reshape(by, h // by, bx, w // bx).mean(axis=(1, 3))
+
+
+def cmd_map(args):
+    """At every position of a coarse grid, sweep Z through --top mm in live view and record how
+    sharp each ~1 mm block is at each height. stackplan.py turns that into per-photo stacks."""
+    import numpy as np
+    if args.lens_gap is None:
+        print("No --lens-gap: relying on the rig being unable to reach the board (README step 0).")
+    elif args.lens_gap < args.top + 2:
+        sys.exit(f"--lens-gap {args.lens_gap:g} mm leaves under 2 mm between the lens and a part "
+                 f"{args.top:g} mm tall. Lower --top, or check the gap.")
+    g = Grbl(args.port)
+    x, y, z = g.ready()
+    if z < args.z0 - 0.01:
+        sys.exit(f"The camera is at Z{z:.2f}, below --z0 {args.z0:.2f}. Raise it first.")
+    x0, y0 = args.start if args.start else (x, y)
+    M, fov, nx, ny, tiles = load_plan(args, x0, y0)
+    offsets = [round(i * args.step, 3) for i in range(int(round(args.top / args.step)) + 1)]
+    frames_dir, scores_dir = (os.path.join(args.out, d) for d in ("frames", "scores"))
+    os.makedirs(frames_dir, exist_ok=True)
+    os.makedirs(scores_dir, exist_ok=True)
+    calib = json.load(open(args.calib))
+    manifest_path = os.path.join(args.out, "map.json")
+    manifest = {"start": [x0, y0], "dx": args.dx, "dy": args.dy, "overlap": args.overlap,
+                "z0": args.z0, "offsets": offsets, "lens_gap": args.lens_gap,
+                "px_per_mm": M, "image_size": calib.get("image_size", [6000, 4000]),
+                "blocks": list(MAP_BLOCKS), "positions": []}
+    per = len(offsets) * 1.05 + 2.5
+    print(f"sweep Z{args.z0:.2f} -> Z{args.z0 + args.top:.2f} in {args.step:g} mm steps "
+          f"({len(offsets)} live-view frames a position), ~{len(tiles) * per / 60:.0f} min")
+    cam = Camera()
+    t_start, up = time.time(), True
+    try:
+        cam.live_view(True)
+        for n, (row, col, x, y) in enumerate(tiles, 1):
+            name = f"r{row:02d}_c{col:02d}"
+            score_path = os.path.join(scores_dir, name + ".npy")
+            # XY moves happen at whatever height the last sweep ended on, between z0 and
+            # z0 + top. The rig must make that safe (README step 0); --lens-gap double-checks.
+            mx, my = g.move_xy(x, y)
+            if not (args.resume and os.path.exists(score_path)):
+                S = np.zeros((len(offsets), *MAP_BLOCKS), np.float32)
+                order = list(range(len(offsets)))
+                for i, k in enumerate(order if up else order[::-1]):
+                    g.move(z=args.z0 + offsets[k])
+                    time.sleep(args.settle if i == 0 else args.zsettle)
+                    im = live_frame(cam)
+                    S[k] = block_sharpness(im)
+                    os.makedirs(os.path.join(frames_dir, name), exist_ok=True)
+                    im.save(os.path.join(frames_dir, name, f"dz{offsets[k]:05.2f}.jpg"), quality=85)
+                up = not up                       # alternate: no climb back between positions
+                np.save(score_path, S)
+            manifest["positions"].append({"name": name, "row": row, "col": col, "x": mx, "y": my})
+            json.dump(manifest, open(manifest_path, "w"), indent=1)
+            left = (time.time() - t_start) / n * (len(tiles) - n)
+            print(f"[{n}/{len(tiles)}] {name} X{mx:.2f} Y{my:.2f}  ~{left / 60:.0f} min left",
+                  flush=True)
+    finally:
+        cam.close()
+    gap = f" --lens-gap {args.lens_gap:g}" if args.lens_gap is not None else ""
+    print(f"done: {len(tiles)} positions in {(time.time() - t_start) / 60:.1f} min -> {args.out}\n"
+          f"next: stackplan.py {args.out} --start X Y --dx DX --dy DY --overlap 0.5{gap}")
+
+
 def cmd_shoot(args):
     g = Grbl(args.port)
     x0, y0, z0 = start_corner(g, args)
     M, fov, nx, ny, tiles = load_plan(args, x0, y0)
+    plan = None
+    if args.stack_plan:
+        if args.stack:
+            sys.exit("Use --stack or --stack-plan, not both.")
+        plan = json.load(open(args.stack_plan))
+        if not plan.get("safe"):
+            sys.exit(f"{args.stack_plan} failed stackplan.py's --lens-gap check; it said why.")
+        pg = plan["grid"]
+        mine = [x0, y0, args.dx, args.dy, args.overlap]
+        if any(abs(a - b) > 0.01 for a, b in zip(mine, [*pg["start"], pg["dx"], pg["dy"], pg["overlap"]])):
+            sys.exit(f"The plan is for --start {pg['start'][0]} {pg['start'][1]} --dx {pg['dx']} "
+                     f"--dy {pg['dy']} --overlap {pg['overlap']}; this grid differs.")
+        if z0 < plan["z0"] - 0.01:                      # z0 is still the current Z here
+            sys.exit(f"The camera is at Z{z0:.2f}, below the plan's lowest Z{plan['z0']:.2f}. "
+                     "Raise it first.")
+        z0 = plan["z0"]                                 # stack heights are relative to the map's z0
     os.makedirs(args.out, exist_ok=True)
     manifest_path = os.path.join(args.out, "tiles.json")
     manifest = {"start": [x0, y0, z0], "dx": args.dx, "dy": args.dy, "px_per_mm": M,
@@ -631,25 +735,40 @@ def cmd_shoot(args):
         manifest["stack_dz"] = args.stack
         print(f"focus stack: {len(args.stack)} shots per tile at Z +"
               + ", +".join(f"{d:g}" for d in args.stack) + " mm above the focus height")
-    t_start = time.time()
+    if plan:
+        os.makedirs(stack_dir, exist_ok=True)
+        manifest["stack_plan"] = os.path.abspath(args.stack_plan)
+        counts = [len(plan["tiles"][f"r{t[0]:02d}_c{t[1]:02d}"]) for t in tiles]
+        print(f"focus stacks from {args.stack_plan}: {sum(counts)} shots, {min(counts)}-"
+              f"{max(counts)} per tile, from Z{z0:.2f} up to Z{z0 + plan['top_dz']:.2f}")
+    t_start, up = time.time(), True
     # On an error or Ctrl-C the camera is closed and the machine stays where it is.
     try:
         cam.live_view(True)
         for n, (row, col, x, y) in enumerate(tiles, 1):
             base = f"r{row:02d}_c{col:02d}"
             name = base + ".jpg"
-            mx, my = g.move_xy(x, y)                      # always at the focus height z0
+            # Without a plan, XY moves always happen at the focus height z0. With one, they
+            # happen at the height the last stack ended on, which the rig must make safe
+            # (README step 0).
+            mx, my = g.move_xy(x, y)
             entry = {"file": name, "row": row, "col": col, "x": mx, "y": my}
-            if args.stack:
-                shots = [os.path.join(stack_dir, f"{base}_z{d:.2f}.jpg") for d in args.stack]
-                if not (args.resume and all(map(os.path.exists, shots))):
-                    for i, (d, shot) in enumerate(zip(args.stack, shots)):
-                        g.move(z=z0 + d)                  # d >= 0: only ever up, away from the board
+            offsets = plan["tiles"][base] if plan else args.stack
+            if offsets:
+                shots = {d: os.path.join(stack_dir, f"{base}_z{d:.2f}.jpg") for d in offsets}
+                if not (args.resume and all(map(os.path.exists, shots.values()))):
+                    # A plan's stacks go up at one tile and down at the next, which saves the
+                    # climb back. Without one, Z only ever goes up from z0 and back.
+                    order = offsets if (up or not plan) else offsets[::-1]
+                    up = not up
+                    for i, d in enumerate(order):
+                        g.move(z=z0 + d)                  # d >= 0: never below z0
                         time.sleep(args.settle if i == 0 else args.zsettle)
-                        cam.capture(shot)
-                    g.move(z=z0)
-                entry["stack"] = [{"file": os.path.relpath(s, args.out), "dz": d}
-                                  for s, d in zip(shots, args.stack)]
+                        cam.capture(shots[d])
+                    if not plan:
+                        g.move(z=z0)
+                entry["stack"] = [{"file": os.path.relpath(shots[d], args.out), "dz": d}
+                                  for d in sorted(offsets)]        # lowest Z first
             else:
                 dest = os.path.join(args.out, name)
                 if not (args.resume and os.path.exists(dest)):
@@ -707,15 +826,29 @@ def main():
                    help="fraction of the frame beyond an edge that must be clear of board (default 0.8)")
     f.add_argument("--feed", type=float, default=1500)
     f.add_argument("--save", default="find.json")
-    for name in ("plan", "trace", "shoot"):
+    for name in ("plan", "trace", "shoot", "map"):
         q = sub.add_parser(name)
         q.add_argument("--dx", type=float, required=True, help="mm to the opposite corner, signed")
         q.add_argument("--dy", type=float, required=True, help="mm to the opposite corner, signed")
         q.add_argument("--start", type=float, nargs=2, metavar=("X", "Y"),
                        help="grid corner, machine coordinates (default: current position)")
         q.add_argument("--overlap", type=float, default=0.3)
-        q.add_argument("--settle", type=float, default=1.5, help="s to wait after a move")
+        q.add_argument("--settle", type=float, default=0.5 if name == "map" else 1.5,
+                       help="s to wait after a move")
         q.add_argument("--est-exposure", type=float, default=1.6, help="for the time estimate")
+        if name == "map":
+            q.add_argument("--out", required=True)
+            q.add_argument("--z0", type=float, required=True,
+                           help="lowest Z of the sweep, about 1.5 mm below where the board is sharp")
+            q.add_argument("--top", type=float, default=16.0,
+                           help="mm the sweep climbs above --z0 (default 16)")
+            q.add_argument("--step", type=float, default=1.0, help="mm between frames (default 1)")
+            q.add_argument("--lens-gap", type=float,
+                           help="optional check: mm from the front of the lens to the plane in "
+                                "focus (measured). Without it, the rig must make reaching the "
+                                "board impossible (README step 0)")
+            q.add_argument("--zsettle", type=float, default=0.3, help="s to wait after a Z step")
+            q.add_argument("--resume", action="store_true", help="skip positions already swept")
         if name == "trace":
             q.add_argument("--feed", type=float, default=600, help="mm/min (default 600 = 10 mm/s)")
         if name == "shoot":
@@ -728,10 +861,12 @@ def main():
             q.add_argument("--only", help="comma-separated tiles to shoot, e.g. r07_c05,r05_c07")
             q.add_argument("--stack", type=stack_offsets,
                            help="focus stack: Z offsets in mm above the focus height, e.g. 0,0.5,1,1.5,2")
+            q.add_argument("--stack-plan",
+                           help="per-tile stacks from stackplan.py (plan.json), instead of --stack")
             q.add_argument("--zsettle", type=float, default=0.6, help="s to wait after a Z step")
     args = p.parse_args()
     {"status": cmd_status, "calibrate": cmd_calibrate, "plan": cmd_plan, "trace": cmd_trace,
-     "shoot": cmd_shoot, "edge": cmd_edge, "find": cmd_find}[args.cmd](args)
+     "shoot": cmd_shoot, "edge": cmd_edge, "find": cmd_find, "map": cmd_map}[args.cmd](args)
 
 
 if __name__ == "__main__":

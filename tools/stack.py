@@ -16,7 +16,7 @@ calibration and mosaic.py still apply.
 
 The result is DIR/rRR_cCC.jpg, the name a plain shoot would give, so mosaic.py picks it up.
 """
-import argparse, json, os, shutil, subprocess, tempfile, time
+import argparse, json, os, shutil, subprocess, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PIL import Image
@@ -58,17 +58,35 @@ def merge(d, tile, keep_tif, merger, threads):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def memory_cap(jobs, tiles, d):
-    """focus-stack holds about 26 bytes per pixel per shot (5.2 GB for 9 shots of 24 MP),
-    so limit the parallel jobs to what fits in 80 % of the free memory."""
-    try:
-        avail = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo")
-                     if l.startswith("MemAvailable:"))
-    except (OSError, StopIteration):
-        return jobs
-    w, h = Image.open(os.path.join(d, tiles[0]["stack"][0]["file"])).size
-    per_job = 26 * w * h * max(len(t["stack"]) for t in tiles)
-    return max(1, min(jobs, int(0.8 * avail // per_job)))
+class MemoryBudget:
+    """focus-stack holds about 26 bytes per pixel per shot (5.2 GB for 9 shots of 24 MP).
+    A job starts only when its stack fits in what the running jobs leave of 80 % of the free
+    memory, so with per-tile stacks (--stack-plan) the small ones merge side by side and a
+    35-shot stack runs alone. A stack bigger than the whole budget waits until nothing else
+    runs."""
+
+    def __init__(self, per_shot):
+        try:
+            avail = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo")
+                         if l.startswith("MemAvailable:"))
+            self.total = 0.8 * avail
+        except (OSError, StopIteration):
+            self.total = None                              # unknown: don't limit
+        self.per_shot, self.used, self.cv = per_shot, 0, threading.Condition()
+
+    def run(self, shots, fn, *a):
+        if self.total is None:
+            return fn(*a)
+        need = min(self.per_shot * shots, self.total)
+        with self.cv:
+            self.cv.wait_for(lambda: self.used + need <= self.total)
+            self.used += need
+        try:
+            return fn(*a)
+        finally:
+            with self.cv:
+                self.used -= need
+                self.cv.notify_all()
 
 
 def main():
@@ -87,17 +105,20 @@ def main():
     if args.only:
         wanted = {n.strip().removesuffix(".jpg") for n in args.only.split(",")}
         tiles = [t for t in tiles if t["file"][:-4] in wanted]
+    per_shot = 0
     if args.merger == "focus-stack" and tiles:
-        capped = memory_cap(args.jobs, tiles, args.dir)
-        if capped < args.jobs:
-            print(f"{args.jobs} jobs won't fit in memory, using {capped}", flush=True)
-            args.jobs = capped
+        w, h = Image.open(os.path.join(args.dir, tiles[0]["stack"][0]["file"])).size
+        per_shot = 26 * w * h
+    budget = MemoryBudget(per_shot)
+    tiles.sort(key=lambda t: -len(t["stack"]))         # the big stacks first, the small ones fill in
     threads = max(2, (os.cpu_count() or 4) // args.jobs)
-    print(f"merging {len(tiles)} stacks with {args.merger}, {args.jobs} jobs", flush=True)
+    limit = f", memory budget {budget.total / 1e9:.0f} GB" if per_shot and budget.total else ""
+    print(f"merging {len(tiles)} stacks with {args.merger}, up to {args.jobs} jobs{limit}", flush=True)
     t0 = time.time()
     with ThreadPoolExecutor(args.jobs) as pool:
-        for n, f in enumerate(as_completed(pool.submit(merge, args.dir, t, args.keep_tif, args.merger, threads)
-                                           for t in tiles), 1):
+        futures = [pool.submit(budget.run, len(t["stack"]), merge, args.dir, t, args.keep_tif,
+                               args.merger, threads) for t in tiles]
+        for n, f in enumerate(as_completed(futures), 1):
             print(f"[{n}/{len(tiles)}] {f.result()}", flush=True)
     print(f"done in {(time.time() - t0) / 60:.1f} min")
 
