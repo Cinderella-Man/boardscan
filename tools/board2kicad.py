@@ -186,15 +186,46 @@ def place(board, template, part, side, to_board, generic):
     if side == "back":
         base = (-base if to_board.mirrors() else base) + to_board.angle_deg()
     local = [(p.GetPosition().x / MM, p.GetPosition().y / MM) for p in template.Pads()]
-    angle, cost = base, float("nan")
+    # The footprint's origin isn't always its middle (a radial capacitor's is pad 1), so place
+    # it by the middle of its pads' bounding box, then nudge it once onto the measured pads.
+    if local:
+        lx, ly = zip(*local)
+        anchor = ((min(lx) + max(lx)) / 2, (min(ly) + max(ly)) / 2)
+    else:
+        anchor = (0.0, 0.0)
+
+    pin1 = to_board(*part["pin1"]) if part.get("pin1") else None
+    one = [k for k, p in enumerate(template.Pads()) if p.GetNumber() == "1"]
+
+    def layout(angle):
+        (ax, ay), = turned([anchor], angle, flip)
+        ox, oy = x - ax, y - ay
+        got = [(ox + px, oy + py) for px, py in turned(local, angle, flip)]
+        if want and got:
+            # one step of ICP: move by the mean offset from each measured pad to its nearest pad
+            d = [min(((wx - gx, wy - gy) for gx, gy in got), key=lambda v: v[0] ** 2 + v[1] ** 2)
+                 for wx, wy in want]
+            mx, my = np.mean([v[0] for v in d]), np.mean([v[1] for v in d])
+            if math.hypot(mx, my) < 1.0:
+                ox, oy = ox + mx, oy + my
+                got = [(gx + mx, gy + my) for gx, gy in got]
+            cost = chamfer(got, want)
+            # Many packages look nearly the same turned half way round (a MOSFET's pads, a
+            # chip's rows): where pin 1 was seen, pad 1 must land on it; otherwise prefer the
+            # measured angle a little.
+            if pin1 and one:
+                gx, gy = got[one[0]]
+                cost += 0.5 * math.hypot(gx - pin1[0], gy - pin1[1])
+            else:
+                cost += 0.002 * (abs((angle - base + 180) % 360 - 180) / 90)
+            return cost, angle, ox, oy
+        return float("nan"), angle, ox, oy
+
     if want and local:
-        options = []
-        for k in (0, 90, 180, 270):
-            a = base + k
-            got = [(x + px, y + py) for px, py in turned(local, a, flip)]
-            options.append((chamfer(got, want), a))
-        cost, angle = min(options)
-    fp.SetPosition(vec(x, y))
+        cost, angle, ox, oy = min(layout(base + k) for k in (0, 90, 180, 270))
+    else:
+        cost, angle, ox, oy = layout(base)
+    fp.SetPosition(vec(ox, oy))
     if flip:
         fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
     fp.SetOrientationDegrees(angle)
@@ -228,6 +259,8 @@ def join_nets(board, tracks, vias, pads, links=(), tol=0.02):
     uf = UnionFind()
     by_pin = {}
     for k, (_, _, _, _, _, _, ref, num) in enumerate(pads):
+        if (ref, str(num)) in by_pin and num:
+            uf.union(("p", by_pin[(ref, str(num))]), ("p", k))   # pads sharing a number are one pin
         by_pin.setdefault((ref, str(num)), k)
     link_name = {}
     missing = []
@@ -388,6 +421,7 @@ def main():
     # parts
     pads, placed = [], 0
     report_counts = defaultdict(int)
+    id_to_ref = {}
     offsets = []
     for path in args.parts:
         pj = json.load(open(path))
@@ -408,7 +442,10 @@ def main():
             fp, cost = place(board, template, part, side, tb, generic)
             if not generic:
                 fp.SetFPIDAsString(part["footprint"])     # keep the library's name with it
-            ref = part.get("designator") or f"{'X' if side == 'front' else 'XB'}{k + 1}"
+            # a part whose label wasn't read is named by its kind and "_u" (unread), e.g. C_u12
+            ref = part.get("designator") or f"{part.get('kind') or 'X'}_u{k + 1}{'' if side == 'front' else 'b'}"
+            if part.get("id"):
+                id_to_ref[part["id"]] = ref
             fp.SetReference(ref)
             fp.SetValue(part.get("marking") or part.get("package") or "?")
             if part.get("populated") is False:
@@ -497,7 +534,10 @@ def main():
     links = []
     for path in args.links:
         for item in json.load(open(path)):
-            links.append((item["name"], [tuple(pin) for pin in item["pins"]]))
+            # a pin is [designator, pad], or ["@part id", pad] for a part with no readable name
+            pins = [(id_to_ref.get(ref[1:], ref) if ref.startswith("@") else ref, str(num))
+                    for ref, num in item["pins"]]
+            links.append((item["name"], pins))
     nets, sizes, missing = join_nets(board, tracks, vias, pads, links)
     report["links"] = {"given": len(links), "pins_not_found": missing}
     with_pads = [s for s in sizes if s[0] >= 2]

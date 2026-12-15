@@ -120,11 +120,14 @@ def main():
     p.add_argument("--scale", type=float, default=None, help="sheet mm per board mm (default: fit)")
     p.add_argument("--paper", default="A0", choices=sorted(PAPERS))
     p.add_argument("--all-pins", action="store_true", help="also draw pins with no net on boxes")
+    p.add_argument("--dnp", action="store_true", help="also draw empty footprints (DNP) and plain holes")
     args = p.parse_args()
 
     board = pcbnew.LoadBoard(args.board)
     fps = []
     for fp in board.GetFootprints():
+        if not args.dnp and (fp.IsDNP() or fp.GetFPIDAsString().startswith("boardscan:Hole")):
+            continue
         x, y = fp.GetPosition().x / MM - ORIGIN_MM[0], fp.GetPosition().y / MM - ORIGIN_MM[1]
         if args.region and not (args.region[0] <= x <= args.region[2] and args.region[1] <= y <= args.region[3]):
             continue
@@ -151,6 +154,10 @@ def main():
         ref = fp.GetReference()
         prefix = re.match(r"[A-Z]+", ref)
         prefix = prefix.group(0) if prefix else ""
+        lib_name = fp.GetFPIDAsString().split(":")[0]
+        for libp, letter in (("Capacitor", "C"), ("Resistor", "R"), ("Inductor", "L"), ("Diode", "D"), ("LED", "D")):
+            if lib_name.startswith(libp) and prefix not in TWO_PIN_KIND:
+                prefix = letter
         nets = {n: v for n, v in pads.items()}
         if len(pads) == 2 and prefix in TWO_PIN_KIND and set(pads) == {"1", "2"}:
             kind = TWO_PIN_KIND[prefix]
