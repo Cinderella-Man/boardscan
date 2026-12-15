@@ -27,7 +27,7 @@ How parts are found:
 Each part gets the package that its measured size matches best, a KiCad footprint chosen by
 footprints.py from the measured body and pads, and the designator printed nearest to it.
 """
-import argparse, json, math, os, sys
+import argparse, json, math, os, re, sys
 
 import cv2
 import numpy as np
@@ -314,6 +314,20 @@ def turn(dx, dy, k):
     return dx, dy
 
 
+GDDR5_ROWS = "ABCDEFGHJKLMNPRTUV"       # JEDEC ball rows, I O Q S W left out
+
+
+def gddr5_balls(pitch=0.802):
+    """The 170 balls of a GDDR5 FBGA (12 x 14 mm), as measured on the sample card's two
+    empty memory footprints (M1, M2): 17 rows (A..V) by columns 1-5 and 10-14 at 0.8 mm
+    (0.802 in the scan), ball A1 top left, rows down. Pads 0.4 mm."""
+    out = []
+    for r, row in enumerate(GDDR5_ROWS):
+        for c in list(range(1, 6)) + list(range(10, 15)):
+            out.append((f"{row}{c}", (c - 7.5) * pitch, (r - 8) * pitch, 0.4, 0.4))
+    return out
+
+
 # Repeated parts of the sample card, each measured once on one example (side mm of the front
 # scan, the example's own orientation): where to cut the template, how well a match must
 # score, and the part's geometry relative to the template's centre. Pads are what can be
@@ -331,6 +345,13 @@ SAMPLE_CARD_REPEATED = {
         centre=(-0.5, 0.35), size=(10.0, 7.1), height=8.5, pads=[], pin1=None,
         anchor="the silkscreen outline's right and bottom edges; the top is 8.5 mm up and "
                "shifted by parallax"),
+    # M3, which sits turned 270 degrees from the ball map's own orientation (A1 top right)
+    "GDDR5 BGA-170": dict(
+        side="front", template=(158.87, 37.84, 15.4, 13.4), thr=0.5, sep_mm=10.0,
+        centre=(0.0, 0.0), size=(14.2, 12.2), height=1.2,
+        pads=[(*turn(x, y, 3), w, h) for _, x, y, w, h in gddr5_balls()],
+        pad_names=[n for n, *_ in gddr5_balls()],
+        pin1=turn(*gddr5_balls()[0][1:3], 3), anchor="the package outline; balls from M1/M2"),
 }
 
 
@@ -351,10 +372,13 @@ def repeated_parts(gray, px_mm, table, side, mm_of=lambda v: v):
             px, py = mx / px_mm + ox, my / px_mm + oy
             w_, h_ = ex["size"] if k % 2 == 0 else ex["size"][::-1]
             pads = []
-            for ddx, ddy, pw, ph in ex["pads"]:
+            for n, (ddx, ddy, pw, ph) in enumerate(ex["pads"]):
                 qx, qy = turn(ddx, ddy, k)
                 pads.append(dict(x_mm=round(px + qx, 3), y_mm=round(py + qy, 3),
-                                 w_mm=pw if k % 2 == 0 else ph, h_mm=ph if k % 2 == 0 else pw, shape="rect"))
+                                 w_mm=pw if k % 2 == 0 else ph, h_mm=ph if k % 2 == 0 else pw,
+                                 shape="circle" if "pad_names" in ex else "rect"))
+                if "pad_names" in ex:
+                    pads[-1]["number"] = ex["pad_names"][n]
             p1 = None
             if ex["pin1"]:
                 qx, qy = turn(*ex["pin1"], k)
@@ -500,6 +524,22 @@ def box_candidates(L, chroma, px_mm, max_len_mm=8.0):
         w, h = (b[2] - b[0]) / px_mm, (b[3] - b[1]) / px_mm
         if 1.2 < max(w, h) / max(min(w, h), 1e-3) < 4.0 and b[4] > 0.6 * (b[2] - b[0]) * (b[3] - b[1]):
             out.append((b[0], b[1], b[2], b[3], 0 if w >= h else 1, 1))
+    # a row of identical chips side by side merges into one component: cut it into n
+    for b in B2:
+        w, h = (b[2] - b[0]) / px_mm, (b[3] - b[1]) / px_mm
+        lo_, sh = max(w, h), min(w, h)
+        if lo_ / max(sh, 1e-3) < 1.6 or not (0.9 <= sh <= 3.5):
+            continue
+        for n in range(2, 7):
+            piece = lo_ / n
+            if 0.45 <= piece / sh <= 0.8:
+                for k in range(n):
+                    if w >= h:
+                        x0_ = b[0] + k * piece * px_mm
+                        out.append((x0_, b[1], x0_ + piece * px_mm, b[3], 1, 4))
+                    else:
+                        y0_ = b[1] + k * piece * px_mm
+                        out.append((b[0], y0_, b[2], y0_ + piece * px_mm, 0, 4))
     adj = pair_candidates(B2, lines, px_mm, max_gap_mm=0.4, min_gap_mm=-0.15, max_area_ratio=15.0)
     nxt = {}
     for i, j, a in adj:
@@ -639,9 +679,31 @@ SAMPLE_CARD_SEEDS = {
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
         ("RS2", "2512", 54.0, 99.2, 0, "current-sense resistor R005"),
         ("U13", "PowerPAK 1212-8", 37.95, 68.4, 0, "four leads on the left; pin 1 not marked"),
+        ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
+        ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
+        ("Q10", "SOT-23", 165.2, 47.3, 180, "one lead left, two right"),
+        ("Q12", "SOT-23", 165.1, 82.55, 180, "one lead left, two right"),
+        ("Y1", "crystal 5032 4-pad", 86.0, 35.3, 90, "27.000 MHz, long side vertical"),
+        ("RS3", "2512", 152.8, 19.8, 0, "current-sense resistor R005"),
+        ("J10", "Mini-Fit Jr 2x03 horizontal", 170.0, 21.85, 180, "PCIe 6-pin power; pin 1 the square pad, bottom right"),
+        ("J12", "JST PH 1x04 vertical", 148.2, 12.6, 180, "fan header; pin 1 under the silkscreen triangle, right"),
+        (None, "inductor 5x5", 90.4, 16.8, 0, "marking 1R0; pads under the body"),
+        (None, "GPU BGA", 116.0, 56.9, 0, "NVIDIA GP106-090-A1; outline of the stiffener, balls not visible"),
     ],
-    "back": [],
+    "back": [
+        ("U3", "SOIC-8", 111.0, 29.5, 90, "IS25WQ040 flash; marking upright, so pin 1 bottom left"),
+        ("U9", "DFN-10 3x3", 157.95, 37.85, 0, "uP1962S; pin 1 dot top left"),
+        ("U27", "QFN-20 3x3 P0.4", 145.0, 93.74, 270, "uP1666Q; silkscreen triangle at pin 1, top right"),
+        ("Q37", "DFN-8 3x3 P0.65", 165.5, 66.2, 90, "B3103; pin 1 dot bottom left"),
+        ("Q38", "DFN-8 3x3 P0.65", 169.05, 64.4, 270, "B3103; pin 1 dot top right"),
+    ],
 }
+
+# parts with no library footprint: outline only (mm)
+PACKAGE_SIZE = {"GPU BGA": (39.9, 39.8), "inductor 5x5": (5.2, 5.2)}
+
+# SOT codes printed on the sample card's small transistors and diodes (see marked_parts)
+SAMPLE_CARD_SOT_CODES = r"^(K72\w?|K7\d|WM|1P|L43\w?|138\w?)$"
 
 
 def local_metal(img, x_mm, y_mm, px_mm, r_mm=8.0):
@@ -655,13 +717,14 @@ def local_metal(img, x_mm, y_mm, px_mm, r_mm=8.0):
     return metal, x0, y0
 
 
-def footprint_part(fp_id, x_mm, y_mm, angle, img=None, px_mm=None, reach_mm=0.6):
+def footprint_part(fp_id, x_mm, y_mm, angle, img=None, px_mm=None, reach_mm=0.6, metal=None):
     """A part with a known footprint near (x_mm, y_mm): fitted to the solder when the picture
-    is given, with the footprint's pads placed where they land. Returns (part dict, score)."""
+    (or an already computed `metal` = (mask, x0_px, y0_px)) is given, with the footprint's
+    pads placed where they land. Returns (part dict, score)."""
     import footprints as F
     score = None
-    if img is not None:
-        metal, X0, Y0 = local_metal(img, x_mm, y_mm, px_mm)
+    if img is not None or metal is not None:
+        metal, X0, Y0 = metal if metal is not None else local_metal(img, x_mm, y_mm, px_mm)
         score, fx, fy = F.fit(metal, fp_id, x_mm * px_mm - X0, y_mm * px_mm - Y0, angle, px_mm, reach_mm)
         if score > 0.25:
             x_mm, y_mm = (fx + X0) / px_mm, (fy + Y0) / px_mm
@@ -761,12 +824,100 @@ def pair_designators(parts, labels, max_mm=3.0):
             # a matching kind (C on a capacitor) is worth half a millimetre; an empty
             # footprint is a poorer home for a label than a part
             cand.append((d + (0.0 if kind == pk else 0.5) + (0.0 if p.get("populated", True) else 0.8), i, j))
+    # big parts carry their labels farther out
+    cand = [(c - (0.3 if parts[j]["w_mm"] * parts[j]["h_mm"] > 20 else 0.0), i, j) for c, i, j in cand]
     cand.sort()
     li, pj, pairs = set(), set(), []
-    for c, i, j in cand:
-        if i in li or j in pj:
-            continue
+    while True:
+        avail = [t for t in cand if t[1] not in li and t[2] not in pj]
+        if not avail:
+            break
+        c0, _, j0 = avail[0]
+        # labels about as close to this part as the closest one: the one with nowhere else
+        # to go takes it
+        rivals = [t for t in avail if t[2] == j0 and t[0] <= c0 + 0.25]
+        def regret(t):
+            other = [u[0] for u in avail if u[1] == t[1] and u[2] != j0]
+            return (min(other) - t[0]) if other else 1e9
+        c, i, j = max(rivals, key=lambda t: (regret(t), -t[0]))
         li.add(i)
         pj.add(j)
         pairs.append((i, j))
     return pairs, [i for i in range(len(labels)) if i not in li]
+
+# Small packages that come many times: one example each, placed by eye (package, side,
+# x, y in side mm, angle, template width and height in mm, lowest match score). Every match
+# is then fitted to the solder with the library footprint, so the example only has to be good
+# enough to cut the template.
+SAMPLE_CARD_TEMPLATES = [
+    ("tantalum 7343", "back", 125.7, 39.15, 90, 6.0, 9.0, 0.40),
+]
+
+
+def templated_parts(img, gray8, px_mm, side, table=SAMPLE_CARD_TEMPLATES, scale=4):
+    """Every copy of the examples in `table` on `side`: template matching on `gray8` (the
+    side at 1/scale of `img`'s resolution), then each match fitted to the solder in `img`.
+    Returns part dicts (side mm), confidence = the template score times the fit score."""
+    import footprints as F
+    px8 = px_mm / scale
+    out = []
+    for pkg, s, x, y, a, tw, th, thr in table:
+        if s != side:
+            continue
+        fid = F.PACKAGES[pkg]
+        ex, score = footprint_part(fid, x, y, a, img, px_mm)
+        cx, cy = ex["x_mm"], ex["y_mm"]
+        x0, y0 = int((cx - tw / 2) * px8), int((cy - th / 2) * px8)
+        tpl = gray8[y0:y0 + int(th * px8), x0:x0 + int(tw * px8)]
+        tcx, tcy = (x0 + tpl.shape[1] / 2) / px8, (y0 + tpl.shape[0] / 2) / px8
+        for sc, mx, my, k in match_template(gray8, tpl, thr, 0.6 * min(tw, th) * px8):
+            ox, oy = turn(cx - tcx, cy - tcy, k)
+            q, fs = footprint_part(fid, mx / px8 + ox, my / px8 + oy, (a + 90 * k) % 360, img, px_mm, reach_mm=0.4)
+            q.update(package=pkg, confidence=round(sc * max(fs or 0, 0), 3), template_score=round(sc, 3),
+                     fit_score=round(fs, 3) if fs is not None else None,
+                     how=f"template match ({sc:.2f}) of one example, fitted to the solder ({fs:.2f})")
+            out.append(q)
+    return out
+
+
+MARKED_PACKAGES = ("SOT-23", "SOT-23-5", "SOT-23-6", "SOT-363")
+
+
+RESISTOR_CODE = r"^(\d{3}|\d{2}R\d|\d?R\d{1,3}|R\d{3})$"     # 101, 2R2, 1R0, R005
+
+
+def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_score=0.5, codes=None):
+    """Small parts found by their marking: a code the OCR read is printed only on a fitted
+    part. A resistor's value code (2R2, 101, R005) is tried as a chip resistor (0603 to 2512,
+    lying either way); another code, if it is one of `codes` (a regex of the codes seen on the
+    card's transistors), as each of `packages` at four angles. Each try is fitted to the
+    solder within a millimetre; the best fit wins if it scores at least `min_score`. An empty
+    footprint has no marking, so it can't be taken for a part this way (the solder alone can't
+    tell the two apart: on this card a SOT-23's body is as black as the mask)."""
+    import footprints as F
+    out = []
+    for m in markings:
+        t = m["text"].strip()
+        if set(t.upper()) <= set("0O.") and len(t) != 3 or len(t) > 8:
+            continue
+        resistor = re.match(RESISTOR_CODE, t.upper().replace("O", "0")) is not None
+        if not resistor and not (codes and re.match(codes, t, re.I)):
+            continue
+        if any(inside(p, m["x_mm"], m["y_mm"], 0.3) for p in taken + out):
+            continue
+        tries = ([(F.chip_footprint(c, "R"), c, a) for c in ("0603", "0805", "1206", "2010", "2512") for a in (0, 90)]
+                 if resistor else [(F.PACKAGES[p], p, a) for p in packages for a in (0, 90, 180, 270)])
+        best = (0.0, None)
+        lm = local_metal(img, m["x_mm"], m["y_mm"], px_mm, r_mm=4.5)
+        for fid, pkg, a in tries:
+            q, s = footprint_part(fid, m["x_mm"], m["y_mm"], a, px_mm=px_mm, reach_mm=1.0, metal=lm)
+            if s is not None and s > best[0]:
+                best = (s, (pkg, q))
+        if best[0] >= min_score:
+            pkg, q = best[1]
+            q.update(package=pkg, kind="R" if resistor else "Q" if pkg in ("SOT-23", "SOT-363") else "U",
+                     marking=t, confidence=round(best[0], 3),
+                     how=f"marking '{t}' read by OCR, fitted to the solder ({best[0]:.2f})"
+                         + ("" if resistor else "; pin 1 not read"))
+            out.append(q)
+    return out
