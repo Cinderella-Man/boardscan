@@ -7,7 +7,7 @@ reference images.
                  [--parts parts_front.json parts_back.json]
                  [--copper copper_front.json copper_back.json]
                  [--images FRONT.jpg BACK.jpg --image-px-per-mm 31.5] [--image-um 50]
-                 [--report report.json]
+                 [--links links.json ...] [--report report.json]
 
 The inputs are what `register_sides.py`/`find_holes.py`, `find_parts.py` and `find_copper.py`
 write (see their docs). Everything in them is in each side's own millimetres: pixels of that
@@ -203,10 +203,26 @@ class UnionFind:
             self.p[ra] = rb
 
 
-def join_nets(board, tracks, vias, pads, tol=0.02):
+def join_nets(board, tracks, vias, pads, links=(), tol=0.02):
     """Join what touches into nets. tracks: [(item, layer, x1, y1, x2, y2, w)], vias:
-    [(item, x, y, r)], pads: [(item, layers, x0, y0, x1, y1, ref, number)], in board mm."""
+    [(item, x, y, r)], pads: [(item, layers, x0, y0, x1, y1, ref, number)], in board mm.
+    links: [(name, [(ref, pad number), ...])], connections known some other way (inferred
+    from the circuit, or measured with a meter); their pads are joined too, and a net that
+    takes in a link is named after it."""
     uf = UnionFind()
+    by_pin = {}
+    for k, (_, _, _, _, _, _, ref, num) in enumerate(pads):
+        by_pin.setdefault((ref, str(num)), k)
+    link_name = {}
+    missing = []
+    for name, pins in links:
+        ks = [by_pin.get((ref, str(num))) for ref, num in pins]
+        missing += [f"{ref}.{num}" for (ref, num), k in zip(pins, ks) if k is None]
+        ks = [k for k in ks if k is not None]
+        for k in ks[1:]:
+            uf.union(("p", ks[0]), ("p", k))
+        for k in ks:
+            link_name[("p", k)] = name
     cell = 1.0
     grid = defaultdict(list)                   # (layer, i, j) -> items
 
@@ -270,7 +286,10 @@ def join_nets(board, tracks, vias, pads, tol=0.02):
         ps = [pads[n] for kind, n in members if kind == "p"]
         if len(members) < 2 or (not ps and len(members) < 2):
             continue
-        if ps:
+        named = sorted({link_name[m] for m in members if m in link_name})
+        if named:
+            name = " / ".join(named)
+        elif ps:
             ref, num = sorted((p[6], p[7]) for p in ps)[0]
             name = f"Net-({ref}-Pad{num})"
         else:
@@ -282,7 +301,7 @@ def join_nets(board, tracks, vias, pads, tol=0.02):
             item.SetNet(net)
         nets.append(name)
         sizes.append((len(ps), len(members)))
-    return nets, sizes
+    return nets, sizes, missing
 
 
 # ---------------------------------------------------------------- images
@@ -325,6 +344,9 @@ def main():
     p.add_argument("--image-px-per-mm", type=float, nargs="+",
                    help="px per mm of the --images (one value, or front and back)")
     p.add_argument("--image-um", type=float, default=50, help="resolution of the embedded scans")
+    p.add_argument("--links", nargs="*", default=[],
+                   help='JSON files of connections known another way: [{"name", "pins": [["L4", "1"], ...], '
+                        '"why"}]; give inferred ones a name that says so, e.g. "VCORE (inferred)"')
     p.add_argument("--report", help="write a JSON summary here")
     args = p.parse_args()
 
@@ -446,7 +468,12 @@ def main():
             n += 1
         report["tracks"][side] = n
 
-    nets, sizes = join_nets(board, tracks, vias, pads)
+    links = []
+    for path in args.links:
+        for item in json.load(open(path)):
+            links.append((item["name"], [tuple(pin) for pin in item["pins"]]))
+    nets, sizes, missing = join_nets(board, tracks, vias, pads, links)
+    report["links"] = {"given": len(links), "pins_not_found": missing}
     with_pads = [s for s in sizes if s[0] >= 2]
     report["nets"] = {"total": len(nets), "joining_two_or_more_pads": len(with_pads),
                       "largest_pad_counts": sorted((s[0] for s in sizes), reverse=True)[:10]}
