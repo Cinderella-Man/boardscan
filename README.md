@@ -220,8 +220,16 @@ tools/clean.py scans/card-2 scans/card-3 --review scans/card-review   # dust spe
 tools/defringe.py scans/card-3 scans/card-4            # colour fringes along white print
 tools/sharpen.py scans/card-4 scans/card-5             # optional: light deconvolution
 tools/mosaic.py scans/card-5 --scale 4 --overview 3000 # mosaic.jpg + labelled overview
-tools/background.py scans/card-5/mosaic.jpg card.jpg   # overview on a plain background
+tools/square.py scans/card-5/mosaic.jpg card-square.jpg # turn the board square
+tools/background.py card-square.jpg card.jpg           # overview on a plain background
 ```
+
+- `square.py` turns the mosaic so the board's long edges run horizontally. The camera sits
+  slightly turned against the machine and a board rarely lies square on the bed, so it comes
+  out a degree or so off (1.2 degrees on the sample card). It measures the tilt from the
+  board's top edge, turns the whole mosaic once (bicubic), and measures again (-0.007 degrees
+  left on the sample card). Do it before anything that measures the board; the same works on
+  openflexure's full-size output, at about twice the mosaic's RGB size in memory.
 
 - `tone_flat.py` evens out the brightness of the photos so the seams don't show. It fits,
   from the overlaps, a correction that depends on both the place in the frame and the pixel's
@@ -241,7 +249,16 @@ python tools/ofs_prep.py scans/card scans/card-ofs
 ```
 
 Its `--stitch_dzi` output opens in [tools/viewer.html](tools/viewer.html) (OpenSeadragon)
-from any HTTP server.
+from any HTTP server. The stitch comes out as tilted as the board was, so square it too, into
+a new file, and make the zoomable tiles from that (openflexure's own tiles are JPEG quality
+75; quality 90 shows visibly less blocking in the dark solder mask):
+
+```bash
+tools/square.py scans/card-ofs/out/card-ofs_stitched.jpg scans/card-ofs/out/card-square.jpg
+python -c "import pyvips; pyvips.Image.new_from_file('scans/card-ofs/out/card-square.jpg', \
+  access='sequential').dzsave('scans/card-ofs/out/square_q90', tile_size=254, overlap=1, \
+  suffix='.jpg[Q=90]')"
+```
 
 **Measuring.** `tools/quality.py` puts numbers on a scan. `sharp` measures every 0.5 mm block
 that ends up in the stitch, `compare` two scans of the same board on the same board locations,
@@ -253,6 +270,60 @@ the centre, with a 100 % contact sheet.
 
 `tools/snap.sh` takes a single photo and prints a sharpness score, which helps when focusing.
 Set `BOARDSCAN_HOST` to run it from another computer over ssh.
+
+**7. Into KiCad.** `scan2kicad.py` turns the mosaic of one side into a KiCad board file to
+work on (KiCad 7 or later; it writes the file itself, so KiCad isn't needed to run it):
+
+```bash
+tools/scan2kicad.py card-square.jpg card.kicad_pcb --um-per-px 16.04 --fingers --ocr \
+    --review card-check.jpg
+tools/scan2kicad.py back-square.jpg back.kicad_pcb --side back --um-per-px 16.04 --fingers --ocr
+```
+
+Give it a squared mosaic (`square.py`); it warns if the board is tilted.
+
+It puts in the board outline on Edge.Cuts (where the board ends and the bed begins), round
+holes as circles on Edge.Cuts, the scan itself at true size as a reference image to trace
+over (on a layer of its own, Scan, so it can be hidden or faded with the Appearance panel's
+Images opacity), and with `--ocr` every reference designator it can read in the silkscreen,
+as text on F.Fab or B.Fab where it is printed. A back-side scan is mirrored and goes on the B
+layers, so it sits where KiCad shows the underside. Everything found is also written to a
+JSON file next to the board. `--ocr` needs RapidOCR, best in a virtualenv of its own (about
+400 MB installed, CPU only; it has OpenCV, NumPy and Pillow, so `scan2kicad.py` runs in it):
+
+```bash
+python3 -m venv venv-ocr && venv-ocr/bin/pip install rapidocr onnxruntime
+venv-ocr/bin/python tools/scan2kicad.py card-square.jpg card.kicad_pcb --fingers --ocr
+```
+
+- **Scale.** `--um-per-px` is the mosaic's scale (4 x the tile scale for `mosaic.py`'s
+  `--scale 4`). `--fingers` measures it instead from the PCIe card-edge fingers, which are
+  exactly 1.00 mm apart; it is printed either way. `--size-mm` fits each axis to a known board
+  size, for example from `grid_shoot.py find`. Prefer the fingers. On the squared back of
+  the sample card the two agree (fitted to the machine's 200.16 x 111.41 mm, the mosaic is
+  15.862 µm/px across and 15.858 down; the fingers say 15.863), but on the front a power
+  connector stands about 1 mm past the edge, so the outline is bigger than the machine's
+  edge-to-edge size and fitting to it skews the scale by about 1 %. Both sides' fingers agree
+  to 0.04 %. (Measured on the tilted mosaic the card looked 2.8 % too tall: a 1.2 degree
+  tilt adds about 4 mm to a 200 mm board's height.)
+- **Reading designators.** RapidOCR runs PaddleOCR's PP-OCR models: a text detector finds
+  each label as a whole line, a recogniser reads it, and a small classifier turns upside-down
+  text. Each 2000 px tile is read as it is and turned 90 degrees, for labels printed across.
+  Then a reading only counts as a designator if it is bright light print on dark mask (which
+  drops part markings such as "K72" on a transistor, or an inductor's "R22") and has a known
+  prefix and a number. In the number only O->0 and I, L->1 are swapped, only when it already
+  has a real digit; a trailing letter is dropped (usually a neighbouring outline, "RS8L"), and
+  a number can't start with 0. Wider swaps (S->5, B->8, G->6) turned printed words into false
+  designators, so they are left out.
+- **How well it reads**, checked label by label against the back of the sample card: 119
+  designators read, 110 right (92 %). Tesseract, which this used before, read 82 with 59
+  right (72 %): it split labels at the wide gaps between silkscreen letters ("C19" for C197),
+  read texture as text ("C4" on traces), and confused RS10 with R510. RapidOCR's remaining
+  errors are mostly labels cut short ("C319" for C3197) and the odd wrong digit ("C2227" for
+  C3227), so treat the designators as a draft to check.
+- **What it isn't.** It is a first step toward tracing a board, not a schematic. A scan shows
+  the two outer layers only; inner layers, buried vias and connections under BGAs can't be
+  photographed. Footprints, tracks and nets are not extracted yet.
 
 ## Notes
 
@@ -316,10 +387,13 @@ shading changes from one position to the next.
 sample card came out sharper in 99 % of its 1 mm cells, by a median 1.21x (1.7x in the best
 tenth), and the softest tenth of the stitched image 1.8x sharper. Noise stayed the same, and
 there are no halos where tall parts meet the board. It took 12 s a stack against 45-50 s for
-`align_image_stack` plus `enfuse`. It needs up to 5 GB of memory per 24 MP stack of 9-10
-shots, so `stack.py` starts a merge only when its stack fits in what the running merges
-leave of the free memory. With per-photo stacks (step 5b), the small ones then merge side by
-side while a 35-shot stack runs alone.
+`align_image_stack` plus `enfuse`. It keeps every aligned shot as 32-bit floats, about 12
+bytes per pixel per shot (7 GB for 26 shots of 24 MP), so `stack.py` starts a merge only when
+its stack fits in what the running merges leave of the free memory, and gives it a share of
+the cores from the merges running at that moment. A 35-shot stack then gets most of the
+machine to itself, while the small stacks of per-photo plans (step 5b) merge side by side.
+Splitting the cores by `--jobs` in advance had left most of them idle while the big stacks
+ran two or three at a time.
 
 **The kit lens is 4-5x softer in the corners than in the centre.** Measured with the same
 spot of the board moved from the centre of the frame to a corner, at f/5.6, f/8 and f/11 alike
@@ -370,6 +444,8 @@ R, G and B as separate pages.
 - A slanted-edge (razor blade) sharpness measurement on the CNC, in lp/mm.
 - Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
 - Picking `--z0` for `map` automatically (it is still read off a quick sweep by hand).
+- In `scan2kicad.py`: both sides in one board (the two scans registered on the fingers and
+  through-holes first), footprints at the detected parts, and copper and vias.
 - `find` measures the outline along four lines through the start point; it could also
   trace the outline and skip grid positions that would show only bed.
 - Approaching every position from the same direction, to cancel backlash.
