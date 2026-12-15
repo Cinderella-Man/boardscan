@@ -10,8 +10,9 @@ into a single image you can zoom into.
 
 The back of a graphics card, 200 × 111 mm: 224 positions, 10 heights each, evened out,
 cleaned of dust specks and stitched (the bare bed around it is replaced by plain grey here).
-The full-resolution image, 52,329 × 30,543 px (582 MB), and 100% crops are in
-[boardscan-images](https://github.com/Cinderella-Man/boardscan-images).
+**[Zoom into it in your browser](https://cinderella-man.github.io/boardscan-images/)**, from the
+whole card down to single pixels. The full-resolution image, 52,329 × 30,543 px (582 MB), and
+100% crops are in [boardscan-images](https://github.com/Cinderella-Man/boardscan-images).
 
 ![The same capacitor from one focus height and from a 4-height focus stack](docs/focus_stack.jpg)
 
