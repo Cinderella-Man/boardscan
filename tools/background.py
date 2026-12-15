@@ -33,7 +33,11 @@ def bed_like(small):
     # texture, and along a turned mosaic's black corner wedge (square.py) that thin line cut the
     # bed off from the picture's border, so the bed was taken for board.
     black = cv2.dilate(np.all(small < 8, axis=-1).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-    bedlike = (((g > 35) & (chroma < 14) & (tex < 2.5)) | black).astype(np.uint8)
+    # Smooth and reddish: something red lying on the bed showed along the card's top edge in
+    # one scan. Red parts on the board (capacitor sleeves) aren't connected to the picture's
+    # border through bed, so they stay; the gold fingers and copper are yellow, not red.
+    reddish = (a > 12) & (a > b) & (tex < 2.5)
+    bedlike = (((g > 35) & (chroma < 14) & (tex < 2.5)) | reddish | black).astype(np.uint8)
     return cv2.morphologyEx(bedlike, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
 

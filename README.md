@@ -53,7 +53,8 @@ make && sudo make install
 otherwise.
 
 The finishing tools (`tone_flat.py`, `wb.py`, `clean.py`, `defringe.py`, `sharpen.py`,
-`background.py`) and the measuring tools (`quality.py`, `lens_test.py`) also need:
+`heightseams.py`, `background.py`) and the measuring tools (`quality.py`, `lens_test.py`,
+`seam_audit.py`) also need:
 
 ```bash
 sudo apt install python3-scipy python3-skimage python3-opencv
@@ -249,12 +250,40 @@ python tools/ofs_prep.py scans/card scans/card-ofs
 ```
 
 Its `--stitch_dzi` output opens in [tools/viewer.html](tools/viewer.html) (OpenSeadragon)
-from any HTTP server. The stitch comes out as tilted as the board was, so square it too, into
-a new file, and make the zoomable tiles from that (openflexure's own tiles are JPEG quality
-75; quality 90 shows visibly less blocking in the dark solder mask):
+from any HTTP server.
+
+openflexure takes each pixel from the nearest photo, and on a board with tall parts that cuts
+some of them (see Notes: neighbouring photos see a tall part up to 0.65 mm apart).
+`heightseams.py` keeps openflexure's positions and chooses each pixel's photo again: every tall
+part comes whole from one photo, and the seams run on the board around it.
 
 ```bash
-tools/square.py scans/card-ofs/out/card-ofs_stitched.jpg scans/card-ofs/out/card-square.jpg
+tools/heightseams.py scans/card-ofs scans/card-ofs/out/card-seams.jpg --map scans/card-map
+tools/heightseams.py scans/card-ofs scans/card-ofs/out/card-seams.jpg --overlaps
+tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are along the seams
+```
+
+- `--map` takes the parts more than `--tall` mm (2.5) above the board from the height map of
+  step 5b. On the sample card's front, 165 of 169 such parts came whole from one photo.
+- `--overlaps` needs no map. For every two neighbouring photos it tries each height from 0 to
+  5 mm and keeps, per pixel, the one where the overlap agrees best; parts `--min-height` mm
+  (0.8) and up count. On the sample card's back it found the screws, capacitors and pin stubs,
+  and seam points 25 px or more apart went from 197 to 45 (the rest are on the bed and
+  stickers). On its front the flat board itself disagreed by up to about 20 px between
+  neighbouring photos and the whole board read as tall, so the front used the map.
+- With 50 % overlap a photo is sure to hold only parts up to about half its size. A bigger part
+  with one flat top (a choke) is cut where the two photos agree, with the second one moved to
+  line the top up; one that isn't flat (a connector, its legs sloping to the board) keeps
+  ordinary seams. `--plan` draws the choice, `--save` keeps it for `seam_audit.py --labels`.
+- `seam_audit.py` phase-correlates the two photos at points every 0.4 mm along every seam and
+  maps the offsets: a few px is registration noise, tens of px is a part cut in two.
+
+The stitch comes out as tilted as the board was, so square it too, into a new file, and make
+the zoomable tiles from that (openflexure's own tiles are JPEG quality 75; quality 90 shows
+visibly less blocking in the dark solder mask):
+
+```bash
+tools/square.py scans/card-ofs/out/card-seams.jpg scans/card-ofs/out/card-square.jpg
 python -c "import pyvips; pyvips.Image.new_from_file('scans/card-ofs/out/card-square.jpg', \
   access='sequential').dzsave('scans/card-ofs/out/square_q90', tile_size=254, overlap=1, \
   suffix='.jpg[Q=90]')"
@@ -387,10 +416,17 @@ moves don't measure scale and rotation precisely. Matching every overlap and sol
 it. openflexure-stitching, fitted over the whole 200 mm scan, measured a camera rotation of
 −1.2° where the short calibration gave +0.6°.
 
-**Tall parts show at the seams.** Neighbouring photos see tall parts from different angles,
-so averaging overlaps shows them twice. `mosaic.py` takes each pixel from the photo that
-saw it most head-on, with a 6 px soft seam. openflexure-stitching uses hard seams, which
-can cut lettering on tall parts in half.
+**Tall parts show at the seams.** Neighbouring photos see tall parts in different places, so
+averaging overlaps shows them twice and a hard seam cuts them. `mosaic.py` takes each pixel from
+the photo that saw it most head-on, with a 6 px soft seam; openflexure-stitching uses hard
+seams. The main cause is the merging, not the viewing angle: `stack.py` lines every shot of a
+stack up with the lowest one, and that enlarges whatever is high up by about 1 % per mm of
+height, around the middle of each photo. Measured on the sample card: an 8.5 mm choke sat
+165 px (0.65 mm) apart in two photos 7.6 mm apart, and 260 px apart in two photos 12 mm apart;
+2 mm capacitors 40 to 60 px. Merging without that alignment (`focus-stack --no-transform`) puts
+tall parts where they belong, but the camera shifts sideways a little at every Z step and the
+merge smears badly, so `heightseams.py` (step 6) takes each tall part whole from one photo
+instead.
 
 **Each photo is darker in the middle and at the bottom than at the edges.** With the light
 coming from one side and the lens a few centimetres above the board, the lens shades the
@@ -470,6 +506,10 @@ R, G and B as separate pages.
 - Approaching every position from the same direction, to cancel backlash.
 - Shooting RAW in the grid (it saves JPEG only), and a RAW development step.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
+- Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
+  belong in every photo; and finding why the front of the sample card disagrees by up to
+  about 20 px on flat board between neighbouring photos, where the back mostly stays within
+  6 px.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License
