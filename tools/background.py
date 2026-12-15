@@ -21,15 +21,24 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 
 
-def card_mask(small):
+def bed_like(small):
+    """Pixels that look like bare bed: light or mid-grey, nearly colourless and smooth, or
+    outside the stitched area. Also true for holes, which show the bed through the board."""
     lab = cv2.cvtColor(small, cv2.COLOR_RGB2LAB).astype(np.float32)
     L, a, b = lab[..., 0] * 100 / 255, lab[..., 1] - 128, lab[..., 2] - 128
     chroma = np.hypot(a, b)
     g = cv2.GaussianBlur(L, (0, 0), 2)
     tex = cv2.GaussianBlur(np.abs(L - cv2.GaussianBlur(L, (0, 0), 1.5)), (0, 0), 2)
-    black = np.all(small < 8, axis=-1)                       # outside the stitched area
+    # Outside the stitched area, widened by 4 px: its sharp edge against the bed reads as
+    # texture, and along a turned mosaic's black corner wedge (square.py) that thin line cut the
+    # bed off from the picture's border, so the bed was taken for board.
+    black = cv2.dilate(np.all(small < 8, axis=-1).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     bedlike = (((g > 35) & (chroma < 14) & (tex < 2.5)) | black).astype(np.uint8)
-    bedlike = cv2.morphologyEx(bedlike, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return cv2.morphologyEx(bedlike, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def card_mask(small):
+    bedlike = bed_like(small)
 
     def touching_border(lab_):
         return set(np.unique(np.concatenate([lab_[0], lab_[-1], lab_[:, 0], lab_[:, -1]]))) - {0}
@@ -41,6 +50,39 @@ def card_mask(small):
     card = (lab_ == 1 + np.argmax(st[1:, cv2.CC_STAT_AREA])).astype(np.uint8)
     n, lab_ = cv2.connectedComponents((1 - card).astype(np.uint8), connectivity=8)
     return (~np.isin(lab_, list(touching_border(lab_)))).astype(np.uint8)
+
+
+def load_reduced(path, factor):
+    """A mosaic decoded at about 1/factor of its size (JPEG DCT scaling, so a gigapixel
+    mosaic never has to fit in memory). -> (RGB array, actual factor)."""
+    im = Image.open(path)
+    full_w = im.width
+    im.draft("RGB", (im.width // factor, im.height // factor))
+    im = im.convert("RGB")
+    if im.width > full_w // factor + 1:                  # draft only reaches 1/2, 1/4, 1/8
+        im = im.resize((full_w // factor, round(im.height * (full_w // factor) / im.width)),
+                       Image.LANCZOS)
+    return np.asarray(im), full_w / im.width
+
+
+def board_angle(small):
+    """Tilt of the board's top edge against the picture's x axis, in degrees: positive when
+    the edge runs down to the right, so the picture must turn anticlockwise by that much.
+    A straight line through the topmost board pixel of each column in the middle 80 % of the
+    width, refitted with notches and tabs dropped as outliers. (The smallest rectangle around
+    the outline was pulled about 0.5 degrees off by them.)"""
+    import math
+    card = card_mask(small)
+    cols = np.flatnonzero(card.any(axis=0))
+    x0, x1 = cols[0], cols[-1]
+    xs = np.arange(int(x0 + 0.1 * (x1 - x0)), int(x1 - 0.1 * (x1 - x0)))
+    top = card[:, xs].argmax(axis=0).astype(float)
+    keep = np.ones(len(xs), bool)
+    for _ in range(6):
+        p = np.polyfit(xs[keep], top[keep], 1)
+        r = np.abs(top - np.polyval(p, xs))
+        keep = r < max(1.5, 3 * np.median(r[keep]))
+    return math.degrees(math.atan(p[0]))
 
 
 def main():
