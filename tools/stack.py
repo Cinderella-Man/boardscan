@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Merge focus-stack shots (grid_shoot.py shoot --stack) into one sharp photo per tile.
 
-  stack.py DIR [--jobs 4] [--only r07_c05,...] [--keep-tif] [--merger focus-stack|enfuse]
+  stack.py DIR [--jobs 6] [--only r07_c05,...] [--keep-tif] [--merger focus-stack|enfuse]
 
 Two mergers. Both align the shots to the first one, correcting the small change in
 magnification between Z heights, so the result keeps the first shot's geometry and the grid
@@ -51,41 +51,55 @@ def merge(d, tile, keep_tif, merger, threads):
         Image.open(fused).convert("RGB").save(out, quality=95)
         if keep_tif:
             shutil.copy(fused, out[:-4] + ".tif")
-        return f"{tile['file']}: {len(shots)} shots merged in {time.time() - t0:.0f} s"
+        return (f"{tile['file']}: {len(shots)} shots merged in {time.time() - t0:.0f} s"
+                + (f" ({threads} threads)" if merger == "focus-stack" else ""))
     except subprocess.CalledProcessError as e:
         return f"{tile['file']}: FAILED ({e.cmd[0]}): {(e.stderr or '').strip()[-300:]}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-class MemoryBudget:
-    """focus-stack holds about 26 bytes per pixel per shot (5.2 GB for 9 shots of 24 MP).
-    A job starts only when its stack fits in what the running jobs leave of 80 % of the free
-    memory, so with per-tile stacks (--stack-plan) the small ones merge side by side and a
-    35-shot stack runs alone. A stack bigger than the whole budget waits until nothing else
-    runs."""
+# focus-stack's peak memory per pixel of one shot. Measured at about 12 (6.9-7.4 GB for
+# 26 shots of 24 MP: each aligned shot is kept as 32-bit float RGB); 13 leaves some margin.
+BYTES_PER_PIXEL_SHOT = 13
+
+
+class Scheduler:
+    """Decides when a merge starts and how many threads it gets.
+
+    A merge starts only when its stack fits in what the running merges leave of 80 % of the
+    free memory, so with per-tile stacks (--stack-plan) a 35-shot stack runs with at most one
+    or two others while the small ones merge side by side. A stack bigger than the whole
+    budget waits until nothing else runs. Threads are handed out when a merge starts, from the
+    merges running at that moment: one merging alone gets every core, six together about a
+    sixth each. Splitting the cores by --jobs in advance left most of them idle while the big
+    stacks ran two or three at a time."""
 
     def __init__(self, per_shot):
+        self.cpus = os.cpu_count() or 4
         try:
             avail = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo")
                          if l.startswith("MemAvailable:"))
-            self.total = 0.8 * avail
+            self.total = 0.8 * avail if per_shot else None
         except (OSError, StopIteration):
             self.total = None                              # unknown: don't limit
-        self.per_shot, self.used, self.cv = per_shot, 0, threading.Condition()
+        self.per_shot, self.used, self.running = per_shot, 0, 0
+        self.cv = threading.Condition()
 
     def run(self, shots, fn, *a):
-        if self.total is None:
-            return fn(*a)
-        need = min(self.per_shot * shots, self.total)
+        need = min(self.per_shot * shots, self.total) if self.total else 0
         with self.cv:
-            self.cv.wait_for(lambda: self.used + need <= self.total)
+            if self.total:
+                self.cv.wait_for(lambda: self.used + need <= self.total)
             self.used += need
+            self.running += 1
+            threads = max(2, self.cpus // self.running)
         try:
-            return fn(*a)
+            return fn(*a, threads)
         finally:
             with self.cv:
                 self.used -= need
+                self.running -= 1
                 self.cv.notify_all()
 
 
@@ -93,7 +107,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
-    p.add_argument("--jobs", type=int, default=4, help="tiles merged in parallel")
+    p.add_argument("--jobs", type=int, default=6,
+                   help="most tiles merged at once (memory may allow fewer; default 6)")
     p.add_argument("--only", help="comma-separated tiles, e.g. r07_c05")
     p.add_argument("--keep-tif", action="store_true", help="also keep the fused TIFF")
     p.add_argument("--merger", choices=["focus-stack", "enfuse"],
@@ -108,16 +123,16 @@ def main():
     per_shot = 0
     if args.merger == "focus-stack" and tiles:
         w, h = Image.open(os.path.join(args.dir, tiles[0]["stack"][0]["file"])).size
-        per_shot = 26 * w * h
-    budget = MemoryBudget(per_shot)
+        per_shot = BYTES_PER_PIXEL_SHOT * w * h
+    sched = Scheduler(per_shot)
     tiles.sort(key=lambda t: -len(t["stack"]))         # the big stacks first, the small ones fill in
-    threads = max(2, (os.cpu_count() or 4) // args.jobs)
-    limit = f", memory budget {budget.total / 1e9:.0f} GB" if per_shot and budget.total else ""
-    print(f"merging {len(tiles)} stacks with {args.merger}, up to {args.jobs} jobs{limit}", flush=True)
+    limit = f", memory budget {sched.total / 1e9:.0f} GB" if sched.total else ""
+    print(f"merging {len(tiles)} stacks with {args.merger}, up to {args.jobs} at a time on "
+          f"{sched.cpus} cores{limit}", flush=True)
     t0 = time.time()
     with ThreadPoolExecutor(args.jobs) as pool:
-        futures = [pool.submit(budget.run, len(t["stack"]), merge, args.dir, t, args.keep_tif,
-                               args.merger, threads) for t in tiles]
+        futures = [pool.submit(sched.run, len(t["stack"]), merge, args.dir, t, args.keep_tif,
+                               args.merger) for t in tiles]
         for n, f in enumerate(as_completed(futures), 1):
             print(f"[{n}/{len(tiles)}] {f.result()}", flush=True)
     print(f"done in {(time.time() - t0) / 60:.1f} min")
