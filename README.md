@@ -428,13 +428,26 @@ it. openflexure-stitching, fitted over the whole 200 mm scan, measured a camera 
 averaging overlaps shows them twice and a hard seam cuts them. `mosaic.py` takes each pixel from
 the photo that saw it most head-on, with a 6 px soft seam; openflexure-stitching uses hard
 seams. The main cause is the merging, not the viewing angle: `stack.py` lines every shot of a
-stack up with the lowest one, and that enlarges whatever is high up by about 1 % per mm of
-height, around the middle of each photo. Measured on the sample card: an 8.5 mm choke sat
-165 px (0.65 mm) apart in two photos 7.6 mm apart, and 260 px apart in two photos 12 mm apart;
-2 mm capacitors 40 to 60 px. Merging without that alignment (`focus-stack --no-transform`) puts
-tall parts where they belong, but the camera shifts sideways a little at every Z step and the
-merge smears badly, so `heightseams.py` (step 6) takes each tall part whole from one photo
-instead.
+stack up with one reference shot, and that enlarges whatever is above the reference's focus
+height by about 1 % per mm, around the middle of each photo. Measured on the sample card: an
+8.5 mm choke sat 165 px (0.65 mm) apart in two photos 7.6 mm apart, and 260 px apart in two
+photos 12 mm apart; 2 mm capacitors 40 to 60 px. Merging without that alignment
+(`focus-stack --no-transform`) puts tall parts where they belong, but the camera shifts
+sideways a little at every Z step and the merge smears badly, so `heightseams.py` (step 6)
+takes each tall part whole from one photo instead.
+
+**The reference shot sets each photo's scale.** `stack.py` used to line every stack up with its
+lowest shot. With a stack plan (step 5b) the lowest shot sits at a different height in every
+tile (0 to 2.8 mm below the board on the sample card's front), so each merged photo had a
+different scale: fitted from the seams, the tiles' scales spread over 1.95 % (standard deviation
+0.48 %), following the first shot's height at about 0.7 % per mm (correlation 0.84). That is up
+to 30 px of mismatch at the edge of an overlap, and it was most of why the front's seams were
+worse than the back's (top 10 % of seam points 18 px apart, against 6). Resizing the finished
+photos afterwards only half worked, because the stitcher then placed them less consistently.
+Lining each stack up with the shot focused on the board instead (now the default, `--reference
+board`) cut the slope of the offset along the four worst seams by 60-95 %. It also gives every
+photo the board's own scale, so the camera calibration holds for the merged photos too (lined
+up with a shot below the board, they had come out about 1 % larger than calibrated).
 
 **Each photo is darker in the middle and at the bottom than at the edges.** With the light
 coming from one side and the lens a few centimetres above the board, the lens shades the
@@ -515,9 +528,9 @@ R, G and B as separate pages.
 - Shooting RAW in the grid (it saves JPEG only), and a RAW development step.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
-  belong in every photo; and finding why the front of the sample card disagrees by up to
-  about 20 px on flat board between neighbouring photos, where the back mostly stays within
-  6 px.
+  belong in every photo.
+- Merging the sample card's front again with `--reference board` (the published image still
+  has the per-tile scales of the old first-shot alignment).
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License
