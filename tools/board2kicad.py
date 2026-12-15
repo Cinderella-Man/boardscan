@@ -365,6 +365,8 @@ def main():
                     report["unmatched_footprints"].append(part["footprint"])
                 template = generic_footprint(part, side, tb)
             fp, cost = place(board, template, part, side, tb, generic)
+            if not generic:
+                fp.SetFPIDAsString(part["footprint"])     # keep the library's name with it
             ref = part.get("designator") or f"{'X' if side == 'front' else 'XB'}{k + 1}"
             fp.SetReference(ref)
             fp.SetValue(part.get("marking") or part.get("package") or "?")
