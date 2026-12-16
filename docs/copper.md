@@ -20,7 +20,10 @@ then `match` once more.
 Options:
 - `--region X0,Y0,X1,Y1` (full-size pixels) limits the work to a part of the board.
 - `--tall` is a boolean mask of tall parts at half size; their tops are not solder mask.
-- `--parts` takes `find_parts.py`'s JSON and skips part bodies.
+- `--parts` takes `find_parts.py`'s JSON and skips part bodies. Its boxes are taken as placed
+  (`w_mm` along x, `h_mm` along y), shrunk 0.15 mm because they include the pads; BGA packages,
+  whose balls are underneath, are grown 0.15 mm instead. Empty footprints and the card edge are
+  not masked.
 - `--outline` takes `register_sides.py`'s JSON and drops tracks and vias on or beyond the board's
   edge (within 0.3 mm of the outline), where the edge and the bed read as ridges too.
 - `--cache` keeps the detections, so the grouping can be redone in under a minute.
@@ -71,7 +74,8 @@ pixels across a trace's bright band. A side is decoded at half size straight fro
 worked on in tiles of 2048 pixels with 96 pixels of overlap.
 
 **Plain mask.** It is dark (L < 48 after a 0.3 mm blur) and colourless (chroma < 15), and not
-right next to anything bright (L > 55, after a 0.05 mm opening so that dust specks don't count).
+right next to anything bright (L > 55, after a 0.05 mm opening so that dust specks don't count)
+or to exposed copper (chroma > 20: drain tabs, the side strips of power MOSFETs, hole rings).
 
 **Traces.**
 1. A ridge filter for each routing angle (0, 45, 90 and 135 degrees): minus the second derivative
@@ -194,25 +198,29 @@ of each side that the other side confirms (`[x_mm, y_mm, d_mm]`, side millimetre
 
 The board is a GP106 graphics card, 200 x 111 mm.
 
-With `--tall`, `--outline`, `--parts` (`find_parts.py`'s part bodies, empty footprints kept), `--dots`
-and `--confirmed`:
+From the final run (v5): `--tall`, `--outline`, `--parts` (`find_parts.py`'s parts as of that
+run: 532 on the front, 757 on the back), `--dots` and `--confirmed`. An earlier run rotated the
+part boxes by their `angle_deg` as well, which masked the 200 or so parts at 90° crosswise; it
+left about 0.8 m of false track on the GPU's substrate, along the gold fingers and on package
+edges, which this run doesn't have.
+
+
 
 | | front (component side) | back |
 |---|---|---|
-| tracks | 6701 segments, 8.3 m | 5270 segments, 5.1 m |
+| tracks | 5750 segments, 7.8 m | 5102 segments, 5.0 m |
 | pads | 2853 | 2536 |
-| vias (of them confirmed dark dots) | 2055 (51) | 3656 (38) |
-| groups | 6312, largest 25 items | 7051, largest 41 items |
-| groups with 2 or more pads and vias | 239 | 273 |
-| track ends: at a pad / at a via / open | 288 / 131 / 3835 | 287 / 303 / 2915 |
-| pads with vias within 0.3 mm | 544 | 424 |
-| width p10 / p50 / p90 | 0.024 / 0.048 / 0.132 mm | 0.024 / 0.040 / 0.071 mm |
-| unconfirmed dark-dot candidates | 2087 | 697 |
+| vias (of them confirmed dark dots) | 2042 (52) | 3671 (38) |
+| groups | 6137, largest 25 items | 7034, largest 41 items |
+| groups with 2 or more pads and vias | 227 | 270 |
+| track ends: at a pad / at a via / open | 270 / 120 / 3480 | 286 / 295 / 2831 |
+| pads with vias within 0.3 mm | 531 | 424 |
+| width p10 / p50 / p90 | 0.024 / 0.048 / 0.131 mm | 0.024 / 0.040 / 0.071 mm |
+| unconfirmed dark-dot candidates | 2166 | 689 |
 
 Segments include the short pieces that complete bends and that bridge silkscreen.
 
-Part bodies take about 5400 segments and 300 vias off the front: markings on the memory chips and
-MOSFETs, almost all of them in groups that were already dropped as lonely. The back's height map
+The back's height map
 is speckled, so its tall-part mask is heights over 1.0 mm, opened at 0.5 mm; with heights over
 0.4 mm a quarter of the flat PCIe area was masked and its traces lost.
 
@@ -254,6 +262,8 @@ What is lost:
 - a faint trace at the edge of a bus (F1);
 - everything in areas packed with pads and silkscreen (F4). There, nothing is far enough from
   bright print to be searched.
+
+These counts are the same for the final run: every crop has the same tracks and vias.
 
 An earlier count of the first six crops found only 58 %. The checking script drew only segments
 with an end inside the crop, so long segments passing through were missed by the counter, not
@@ -303,27 +313,27 @@ again and overstate chance.
 
 | match within | pairs | shifted controls: median (range) |
 |---|---|---|
-| 0.10 mm | 606 | 8 (2-29) |
-| 0.15 mm | 713 | 20 (6-142) |
-| 0.25 mm | 756 | 69 (35-236) |
+| 0.10 mm | 605 | 7 (2-29) |
+| 0.15 mm | 712 | 21 (6-141) |
+| 0.25 mm | 752 | 67 (32-237) |
 
 This leaves out the confirmed dark dots, which match by construction. So about 690 vias found
 here are seen on both sides, and the pairs within 0.1 mm are almost all real (median distance
-0.068 mm, 90 % within 0.13 mm, with the sides' registration as of this run). `match` pairs one
-to one within 0.25 mm, confirmed dots included: 825 pairs, out of 2055 front and 3656 back vias.
+0.068 mm, 90 % within 0.13 mm). `match` pairs one to one within 0.25 mm, confirmed dots
+included: 822 pairs, out of 2042 front and 3671 back vias.
 
-With `--holes`, `find_holes.py` adds 454 vias on the front (2474 in all) and 886 on the back
-(4508). The rest of its vias are within a via's radius of one found here.
+With `--holes`, `find_holes.py` adds 460 vias on the front (2468 in all) and 874 on the back
+(4534). The rest of its vias are within a via's radius of one found here.
 
 ### Per part
 
 `parts` with `find_parts.py`'s parts gives, per pin, the vias beside it and the other parts' pins
 reached by the same track group:
-- front: 515 parts, 2744 pins; 28 pins have a track to another part's pin, and 542 have vias
+- front: 532 parts, 2778 pins; 47 pins have a track to another part's pin, and 603 have vias
   within 0.3 mm;
-- back: 676 parts, 1439 pins; 14 and 200.
+- back: 757 parts, 1598 pins; 43 and 251.
 
-With `find_holes.py`'s vias as well (`--holes`), 572 front pins and 266 back pins have vias
+With `find_holes.py`'s vias as well (`--holes`), 649 front pins and 332 back pins have vias
 within 0.3 mm.
 
 In the power stage the MOSFETs' drain tabs have 1-3 vias within 0.3 mm (5-7 within 1 mm). Their

@@ -53,6 +53,7 @@ PAD_MAX_ASPECT = 7.0                    # thinner and longer than this: a silksc
 PAD_MIN_FILL = 0.6                      # share of its rectangle a pad fills (a round one 0.79)
 PAD_MAX_MM = 8.0                        # longer ones are outlines or labels
 PAD_FUSE_MM = 0.08                      # gaps this small inside one pad are closed
+COPPER_CHROMA = 20                      # exposed copper is this colourful (mask is under 10)
 MASK_L_MAX = 48                         # plain mask is darker than this (L 3-20 front, up to 40 back)
 NEAR_BRIGHT_MM = 0.14                   # no trace search this close to silkscreen, pads, parts
 HUG_MM, HUG_SHARE = 0.25, 0.7           # a line this close beside a bright edge, most of its length, is an outline
@@ -70,7 +71,8 @@ HOLE_MIN_MM = 0.25                      # find_holes.py gives the drill; the via
 CONFIRM_MM = 0.12                       # a dark dot is a via if the other side has one this close
 THROUGH_MM = 0.25                       # a back via this close to a front via (registered) is the same hole
 OUTLINE_MARGIN_MM = 0.3                 # tracks and vias this close to the board edge are dropped
-BODY_MAX_MM = 30.0                      # larger 'parts' (the card edge) aren't masked as bodies
+BODY_SHRINK_MM = 0.15                   # part boxes are shrunk this much (they include the pads)
+BODY_MAX_ASPECT = 10                    # longer, thinner 'parts' (the card edge) aren't bodies
 PAD_VIA_MM = 0.3                        # vias this close to a pad are listed with it (pad_vias)
 DISH_MM = 0.55                          # pieces tangent to a via within this are its dish's rim
 RIM_MM = 0.3                            # short lines centred this close to a via are its rim
@@ -98,8 +100,8 @@ def surface(bgr, px_mm):
     """Per pixel: lightness L (0-100), chroma, and where the plain solder mask is.
 
     Plain mask is dark and colourless around (a trace's ridge averages away). Anything as
-    bright as silkscreen, pads or light parts is excluded with a small margin, since their
-    edges are ridges too."""
+    bright as silkscreen, pads or light parts, and exposed copper, is excluded with a small
+    margin, since their edges are ridges too."""
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     L = lab[..., 0] * (100 / 255)
     chroma = np.hypot(lab[..., 1] - 128, lab[..., 2] - 128)
@@ -110,7 +112,12 @@ def surface(bgr, px_mm):
     o = max(3, int(0.05 * px_mm) | 1)
     bright = cv2.morphologyEx((L > 55).astype(np.uint8), cv2.MORPH_OPEN,
                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (o, o))) > 0
-    near_bright = cv2.dilate(bright.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+    # exposed copper (drain tabs, the side strips of power MOSFETs, hole rings) is orange, not
+    # bright, but its edges are steps just the same
+    copper = cv2.morphologyEx(((chroma > COPPER_CHROMA) & (L > 20)).astype(np.uint8), cv2.MORPH_OPEN,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (o, o))) > 0
+    near_bright = cv2.dilate((bright | copper).astype(np.uint8),
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
     mask = (cv2.GaussianBlur(L, (0, 0), s) < MASK_L_MAX) & (cv2.GaussianBlur(chroma, (0, 0), s) < 15) & ~near_bright
     return L, chroma, mask, bright
 
@@ -958,20 +965,25 @@ def pad_list(pad_lab, n, px_mm):
     return out
 
 
-def body_mask(parts_json, region, shape, px_mm_full=PX_MM_FULL, shrink_mm=0.15):
+def body_mask(parts_json, region, shape, px_mm_full=PX_MM_FULL, shrink_mm=BODY_SHRINK_MM):
     """Part bodies (from find_parts.py's JSON) as a half-size raster over `region`: their
     tops are not solder mask, and markings on them look like traces and vias."""
     m = np.zeros(shape, np.uint8)
     parts = json.load(open(parts_json))['parts']
     for p in parts:
         w, h = p.get('w_mm') or 0, p.get('h_mm') or 0
-        if w <= 2 * shrink_mm or h <= 2 * shrink_mm or max(w, h) > BODY_MAX_MM:
+        if w <= 2 * shrink_mm or h <= 2 * shrink_mm or max(w, h) > BODY_MAX_ASPECT * min(w, h):
             continue                                   # the card-edge connector is not a body
         if p.get('populated') is False:
             continue                                   # an empty footprint: its copper shows
         c = ((p['x_mm'] * px_mm_full - 0.5) / 2 - region[0], (p['y_mm'] * px_mm_full - 0.5) / 2 - region[1])
-        sz = ((w - 2 * shrink_mm) * px_mm_full / 2, (h - 2 * shrink_mm) * px_mm_full / 2)
-        box = cv2.boxPoints((c, sz, p.get('angle_deg') or 0)).astype(np.int32)
+        # a BGA's balls are underneath, nothing at its edge to keep: grow it instead, so the
+        # package's edge (relief, like everything else) goes too
+        sh = -shrink_mm if 'BGA' in (p.get('package') or '').upper() else shrink_mm
+        sz = ((w - 2 * sh) * px_mm_full / 2, (h - 2 * sh) * px_mm_full / 2)
+        # w_mm, h_mm are the box along x and y as placed: angle_deg is the footprint's turn,
+        # already in them (find_parts.py's convention)
+        box = cv2.boxPoints((c, sz, 0)).astype(np.int32)
         cv2.fillConvexPoly(m, box, 1)
     return m > 0
 
