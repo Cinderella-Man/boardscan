@@ -200,6 +200,179 @@ def check_part(scan, smap, side, pads, max_shift_mm=0.6):
             "_crop": (x0, y0, w, h), "_polys": polys}
 
 
+# ---------------------------------------------------------------- polarity
+def along_pads(scan, p1, p2, out=(160, 96)):
+    """The part cut out along its pads' axis, pad 1 on the left, as normalised grey."""
+    mid, L = (p1 + p2) / 2, np.linalg.norm(p2 - p1)
+    u = (p2 - p1) / L
+    w, h = out
+    sx, sy = 1.25 * L / w, 0.75 * L / h                        # full px per output px
+    n = int(1.6 * L)
+    x0, y0 = int(mid[0] - n / 2), int(mid[1] - n / 2)
+    g = cv2.cvtColor(scan.crop(x0, y0, n, n), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # output (i, j) -> crop px: mid + (j - w/2) sx u + (i - h/2) sy u_perp
+    A = np.array([[u[0] * sx, -u[1] * sy, 0], [u[1] * sx, u[0] * sy, 0]], np.float32)
+    A[:, 2] = mid - [x0, y0] - A[:, 0] * w / 2 - A[:, 1] * h / 2
+    im = cv2.warpAffine(g, A, (w, h), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP)
+    return (im - im.mean()) / (im.std() + 1e-6)
+
+
+def same_way_round(crops):
+    """For parts of one kind cut out pad 1 left: does each look more like the others as it
+    is, or turned half round? -> list of (as_is, turned) correlations."""
+    out = []
+    for i, c in enumerate(crops):
+        others = np.median([d for j, d in enumerate(crops) if j != i], axis=0)
+        out.append((float((c * others).mean()), float((np.rot90(c, 2) * others).mean())))
+    return out
+
+
+def stripe_side(scan, centre, p1, p2, diam_px):
+    """A radial electrolytic's sleeve stripe marks the negative lead. Seen from above it is
+    a sector of the top whose colour differs from the rest. -> (angle between the stripe and
+    the direction to pad 2, degrees; the stripe's colour contrast)"""
+    n = int(2.4 * diam_px / 2)
+    x0, y0 = int(centre[0] - n / 2), int(centre[1] - n / 2)
+    small = cv2.resize(scan.crop(x0, y0, n, n), (300, 300), interpolation=cv2.INTER_AREA)
+    k = 300 / n
+    lab = lab_of(cv2.GaussianBlur(small, (0, 0), 2))
+    yy, xx = np.mgrid[0:300, 0:300]
+    rr = np.hypot(xx - 150, yy - 150) / (diam_px / 2 * k)
+    th = np.arctan2(yy - 150, xx - 150)
+    ann = (rr > 0.55) & (rr < 0.92)
+    bins = ((th + np.pi) / (2 * np.pi) * 72).astype(int) % 72
+    prof = np.array([np.median(lab[ann & (bins == i)], 0) for i in range(72)])
+    d = np.linalg.norm(prof - np.median(prof, 0), axis=1)
+    hot = (d > max(8, np.percentile(d, 70))) * d
+    a = (np.arange(72) + 0.5) / 72 * 2 * np.pi - np.pi
+    ang = math.atan2(np.sum(np.sin(a) * hot), np.sum(np.cos(a) * hot))
+    to2 = p2 - centre
+    diff = abs((math.degrees(ang - math.atan2(to2[1], to2[0])) + 180) % 360 - 180)
+    return diff, float(d.max())
+
+
+def check_polarity(board, smap, scans):
+    """Radial electrolytics (top view, front) and moulded tantalums ("[+]" print)."""
+    import pcbnew
+    out, tant = [], []
+    for f in board.GetFootprints():
+        lib = str(f.GetFPID().GetUniStringLibId())
+        kind = "radial" if ("CP_Radial" in lib or "CP_Elec" in lib) else \
+            ("tantalum" if "Tantalum" in lib else None)
+        if kind is None:
+            continue
+        side = "back" if f.GetLayer() == pcbnew.B_Cu else "front"
+        pads = {p.GetNumber(): np.array([p.GetPosition().x / 1e6, p.GetPosition().y / 1e6]) for p in f.Pads()}
+        if "1" not in pads or "2" not in pads:
+            continue
+        p1, p2 = smap.to_px(side, pads["1"])[0], smap.to_px(side, pads["2"])[0]
+        row = {"ref": f.GetReference(), "footprint": lib, "side": side, "kind": kind}
+        if kind == "radial":
+            bb = f.GetBoundingBox(False, False)
+            diam = min(bb.GetWidth(), bb.GetHeight()) / 1e6 * PX_PER_MM
+            diff, con = stripe_side(scans[side], (p1 + p2) / 2, p1, p2, diam)
+            row.update(stripe_vs_pad2_deg=round(diff, 1), stripe_contrast=round(con, 1),
+                       ok=bool(diff < 90), sure=bool(con > 15 and (diff < 60 or diff > 120)))
+        else:
+            tant.append((row, along_pads(scans[side], p1, p2)))
+        out.append(row)
+    # moulded tantalums: their print ("[+]" at the anode) is the same on every one, so a part
+    # whose footprint is the wrong way round looks like the others only when turned half round
+    if len(tant) >= 3:
+        for (row, _), (same, turned) in zip(tant, same_way_round([c for _, c in tant])):
+            row.update(like_others=round(same, 3), like_others_turned=round(turned, 3),
+                       ok=bool(same >= turned), sure=bool(abs(same - turned) > 0.1))
+    else:
+        for row, _ in tant:
+            row.update(ok=True, sure=False)
+    return out
+
+
+# ---------------------------------------------------------------- tracks
+def _track_tile(args):
+    """Ridge contrast of the track pieces in one tile: |L on the track's middle half - L just
+    beside it (w/2 + 0.04 to w/2 + 0.1 mm)|, median over points every 0.05 mm; the same for
+    the piece moved 0.35 mm sideways, as a control."""
+    path, tx, ty, T, pieces = args
+    cv2.setNumThreads(1)
+    scan = Scan(path)
+    m = 160
+    rgb = scan.crop(tx - m, ty - m, T + 2 * m, T + 2 * m)
+    q = cv2.resize(rgb, ((T + 2 * m) // Q, (T + 2 * m) // Q), interpolation=cv2.INTER_AREA)
+    L = cv2.GaussianBlur(lab_of(q)[..., 0], (0, 0), 0.8)
+    out = []
+    for (i, a, b, w) in pieces:                       # full-size px; w px
+        a = (np.array(a) - [tx - m, ty - m]) / Q
+        b = (np.array(b) - [tx - m, ty - m]) / Q
+        wq = w / Q
+        d = b - a
+        ln = np.hypot(*d)
+        if ln < 1:
+            continue
+        u = d / ln
+        nv = np.array([-u[1], u[0]])
+        t = np.arange(0, ln, 0.05 * QPX)[:, None]
+        base = a + t * u
+        res = []
+        offs = [0.0, 0.35 * QPX, -0.35 * QPX] + list(np.arange(-0.15, 0.1501, 0.0125) * QPX)
+        for off in offs:
+            c = base + off * nv
+            inner = [c + k * nv for k in np.linspace(-wq / 4, wq / 4, 3)]
+            outer = [c + s_ * (wq / 2 + k * QPX) * nv for s_ in (-1, 1) for k in (0.04, 0.07, 0.1)]
+
+            def at(pts):
+                pts = np.array(pts, np.float32)
+                return cv2.remap(L, pts[..., 0], pts[..., 1], cv2.INTER_LINEAR).mean(0)
+            res.append(float(np.median(np.abs(at(inner) - at(outer)))))
+        sweep = np.array(res[3:])
+        k = int(np.argmax(sweep))
+        best_off = float(offs[3 + k] / QPX)                 # mm, along nv (left of a->b)
+        out.append((i, ln * Q / PX_PER_MM, res[0], (res[1] + res[2]) / 2, best_off, float(sweep[k]),
+                    nv.tolist()))
+    return out
+
+
+def check_tracks(board, smap, scans, workers=8, T=4096):
+    import pcbnew
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    tracks = [t for t in board.GetTracks() if type(t).__name__ == "PCB_TRACK"]
+    jobs = {}
+    info = []
+    for i, t in enumerate(tracks):
+        side = "back" if t.GetLayer() == pcbnew.B_Cu else "front"
+        a = smap.to_px(side, [t.GetStart().x / 1e6, t.GetStart().y / 1e6])[0]
+        b = smap.to_px(side, [t.GetEnd().x / 1e6, t.GetEnd().y / 1e6])[0]
+        w = t.GetWidth() / 1e6 * PX_PER_MM
+        info.append((side, t.GetLength() / 1e6, t.GetWidth() / 1e6))
+        n = max(1, int(np.ceil(np.hypot(*(b - a)) / (1.0 * PX_PER_MM))))      # pieces of <= 1 mm
+        for k in range(n):
+            pa, pb = a + (b - a) * k / n, a + (b - a) * (k + 1) / n
+            mid = (pa + pb) / 2
+            key = (side, int(mid[0] // T), int(mid[1] // T))
+            jobs.setdefault(key, []).append((i, pa.tolist(), pb.tolist(), w))
+    args = [(scans[side], kx * T, ky * T, T, pcs) for (side, kx, ky), pcs in jobs.items()]
+    acc = {}
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as ex:
+        for res in ex.map(_track_tile, args):
+            for i, ln, r, c, bo, br, nv in res:
+                acc.setdefault(i, []).append((ln, r, c, bo, br, nv[0], nv[1]))
+    rows = []
+    for i, (side, length, width) in enumerate(info):
+        v = np.array(acc.get(i, []))
+        if not len(v):
+            continue
+        wsum = v[:, 0].sum()
+        r, c = float((v[:, 0] * v[:, 1]).sum() / wsum), float((v[:, 0] * v[:, 2]).sum() / wsum)
+        bo, br = float((v[:, 0] * v[:, 3]).sum() / wsum), float((v[:, 0] * v[:, 4]).sum() / wsum)
+        nvec = v[0, 5:7]
+        rows.append({"track": i, "side": side, "length_mm": round(length, 3), "width_mm": round(width, 3),
+                     "ridge": round(r, 2), "control": round(c, 2),
+                     "best_offset_mm": round(bo, 4), "best_ridge": round(br, 2),
+                     "normal_px": [round(float(nvec[0]), 3), round(float(nvec[1]), 3)]})
+    return rows
+
+
 # ---------------------------------------------------------------- the whole board
 def collect_parts(board_path):
     """Footprints with their pad polygons on the side where they can be seen: SMD parts on
@@ -298,6 +471,35 @@ def contact_sheet(parts, results, scans_paths, smap, path, n=40, tile=240, cols=
                 [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
+def track_sheet(board, smap, scans_paths, rows, path, tile=240, cols=8):
+    """The suspect tracks (green) on their scan, contrast stretched."""
+    if not rows:
+        return
+    tracks = [t for t in board.GetTracks() if type(t).__name__ == "PCB_TRACK"]
+    scans = {k: Scan(v) for k, v in scans_paths.items()}
+    tiles = []
+    for r in rows:
+        t, side = tracks[r["track"]], r["side"]
+        a = smap.to_px(side, [t.GetStart().x / 1e6, t.GetStart().y / 1e6])[0]
+        c = smap.to_px(side, [t.GetEnd().x / 1e6, t.GetEnd().y / 1e6])[0]
+        mid = (a + c) / 2
+        n = int(max(np.hypot(*(c - a)) * 1.3, 1.2 * PX_PER_MM))
+        x0, y0 = int(mid[0] - n / 2), int(mid[1] - n / 2)
+        im = cv2.cvtColor(cv2.resize(scans[side].crop(x0, y0, n, n), (tile, tile), interpolation=cv2.INTER_AREA),
+                          cv2.COLOR_RGB2BGR).astype(np.float32)
+        im = (np.clip(im / max(1, np.percentile(im, 99)), 0, 1) ** 0.6 * 255).astype(np.uint8)
+        k = tile / n
+        cv2.line(im, (int((a[0] - x0) * k), int((a[1] - y0) * k)), (int((c[0] - x0) * k), int((c[1] - y0) * k)),
+                 (0, 255, 0), 1, cv2.LINE_AA)
+        cv2.putText(im, f"{side[0]} #{r['track']} {r['ridge']:.1f}/{r['control']:.1f}", (3, 13),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 255), 1)
+        tiles.append(im)
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    cv2.imwrite(path, np.vstack([np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)]),
+                [cv2.IMWRITE_JPEG_QUALITY, 85])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("board"); p.add_argument("sides"); p.add_argument("front"); p.add_argument("back")
@@ -365,8 +567,30 @@ def main():
                      for f in ("pads_on_mask", "shifted", "package_size", "pads_on_white")},
         "worst": [rows[i]["ref"] for i in worst],
     }
+    pol = check_polarity(board, smap, {k: Scan(v) for k, v in scans.items()})
+    summary["polarity"] = {"checked": len(pol), "ok": sum(r["ok"] for r in pol),
+                           "mismatch": [r["ref"] for r in pol if not r["ok"]],
+                           "unsure": [r["ref"] for r in pol if not r["sure"]]}
+    print(f"polarity: {summary['polarity']}", flush=True)
+    trk = check_tracks(board, smap, scans, workers=args.workers)
+    for t in trk:
+        t["no_ridge"] = bool(t["ridge"] < 4 and t["ridge"] < 1.5 * t["control"])
+    ridge = np.array([t["ridge"] for t in trk])
+    control = np.array([t["control"] for t in trk])
+    bad = [t for t in trk if t["no_ridge"]]
+    summary["tracks"] = {
+        "checked": len(trk), "ridge_median": round(float(np.median(ridge)), 2),
+        "control_median": round(float(np.median(control)), 2),
+        "no_ridge": len(bad), "no_ridge_length_mm": round(sum(t["length_mm"] for t in bad), 1),
+        "no_ridge_by_side": {sd: sum(1 for t in bad if t["side"] == sd) for sd in ("front", "back")},
+        "best_offset_median_mm": round(float(np.median([abs(t["best_offset_mm"]) for t in trk])), 4),
+        "no_ridge_best_offset_median_mm": round(float(np.median([abs(t["best_offset_mm"]) for t in bad])), 4)
+        if bad else None}
+    print(f"tracks: {summary['tracks']}", flush=True)
+    track_sheet(board, smap, scans, sorted(bad, key=lambda t: -t["length_mm"])[:32],
+                os.path.join(args.out_dir, "board_check_tracks.jpg"))
     with open(os.path.join(args.out_dir, "board_check.json"), "w") as fh:
-        json.dump({"summary": summary, "parts": rows}, fh, indent=1)
+        json.dump({"summary": summary, "parts": rows, "polarity": pol, "tracks": trk}, fh, indent=1)
     print(json.dumps({k: (len(v) if isinstance(v, list) else v) for k, v in summary["suspects"].items()}))
     contact_sheet([parts[i] for i in worst], [results[i] for i in worst], scans, smap,
                   os.path.join(args.out_dir, "board_check_worst.jpg"))

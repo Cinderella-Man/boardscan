@@ -9,9 +9,13 @@ python3 tools/board_check.py card.kicad_pcb sides.json scans/card/front_square.j
         scans/card/back_square.jpg check/ [--origin 30,30] [--workers 8]
 ```
 
-It writes `check/board_check.json` (a score per part and per pad, the flags, overall numbers,
-the suspect lists) and `check/board_check_worst.jpg` (the 40 worst parts, pad outlines drawn).
-The whole board takes about 15 s with 8 worker processes. It needs KiCad's `pcbnew` (KiCad 9)
+It writes:
+- `check/board_check.json`: a score per part and per pad, the flags, polarity, per-track ridge
+  numbers, overall numbers and the suspect lists;
+- `check/board_check_worst.jpg`: the 40 worst parts, pad outlines drawn;
+- `check/board_check_tracks.jpg`: the longest suspect tracks.
+
+The whole board takes about 30 s with 8 worker processes. It needs KiCad's `pcbnew` (KiCad 9)
 and OpenCV, NumPy, SciPy and pyvips in the same Python. One way to get them: a venv made with
 `--system-site-packages` from the Python that has `pcbnew`.
 
@@ -51,7 +55,25 @@ another pitch fits better by 0.1 or more, and differs by 20 % or more, the part 
 - `shifted` (with the suggested shift in board mm);
 - `package_size` (with the better pitch factor).
 
-## Results on the sample card (first pass)
+**Polarity.** Two checks, done where they can be:
+- Radial electrolytics, seen from above: the sleeve's stripe marks the negative lead and shows
+  as a sector of the top in another colour (red on the polymer caps, black on the others). The
+  direction of that sector from the can's centre must point to pad 2 (−).
+- Moulded tantalums print "[+]" at the anode. Reading the print reliably was harder than
+  comparing parts: every tantalum of one kind carries the same print, so each one is cut out
+  along its pad axis (pad 1 on the left) and correlated with the median of the others. A
+  footprint the wrong way round correlates better when turned half round.
+
+ICs' pin-1 marks aren't checked yet.
+
+**Tracks.** Each track is cut into pieces of at most 1 mm and sampled every 0.05 mm. At each
+point, the lightness of the track's middle half is compared with the mask just beside it
+(w/2 + 0.04 to 0.1 mm): a trace under the mask is a ridge, so the difference is large. The same
+is measured with the track moved 0.35 mm sideways, as a control, and with small offsets of up
+to ±0.15 mm, to find where the ridge is strongest. A track is flagged **no_ridge** when its
+contrast is under 4 (L*) and under 1.5 × the control.
+
+## Results on the sample card
 
 1,189 footprints checked (502 on the front, 687 on the back; 11 through-hole parts checked
 from below; 367 marked DNP). The median score is 0.92 (quartiles 0.85 and 0.97). Medians per
@@ -74,6 +96,19 @@ footprints that fit far better at 0.6–0.7 × the pitch, so the parts are proba
 
 ![The 40 parts that fit worst, pad outlines in green; magenta: the suggested shift](img/board_check_worst.jpg)
 
+**Polarity**: all 10 radial electrolytics have their stripe within 4–55° of pad 2's
+direction (stripe contrast 24–50). All 5 tantalums match the others as placed (correlation
+0.22–0.53) and not turned half round (−0.12 to 0.02). On all 5, the "[+]" was also checked by
+eye to be at pad 1. No polarity mismatch.
+
+**Tracks**: of 8,354 tracks (12.9 m), the median ridge contrast is 17 L* against 2.8 for the
+shifted control, and the median best sideways offset is 6 µm: the tracks sit on their traces.
+847 tracks (1.9 m) are flagged `no_ridge` (530 front, 317 back). Two kinds show up on their
+contact sheet (`board_check_tracks.jpg`):
+- tracks in the dense memory buses that lie beside a trace or in the gap. Their best offset is
+  56 µm (median), but in no common direction: the mean offset is under 0.011 mm in x and y;
+- tracks traced along dirt, fibres, a part's body or a silkscreen edge.
+
 Is there a systematic placement error? Each part's best shift was measured whether or not it
 is flagged. Among the parts where a shift helps at all (gain over 0.05), the median shift is
 (−0.08, +0.10) mm on the front and (+0.08, −0.09) mm on the back. Along the pad axis of the
@@ -86,5 +121,7 @@ scatter. So there's nothing board-wide to fix, only single parts.
   cores are often scored as mask, so `pads_on_mask` on those packages is mostly a false alarm.
 - A smooth tinned terminal and silkscreen look alike, so "flat white" counts as good. A pad
   that lands on silkscreen isn't caught.
+- The track contrast is unreliable in tight buses: the sideways control lands on the next
+  trace, and a trace shows as two bright edges rather than one ridge.
 - The shift search can't tell two identical neighbours apart. Shifts that would land a
   footprint on the next part are rejected only because they don't improve the contrast.
