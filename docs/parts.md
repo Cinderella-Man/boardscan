@@ -17,12 +17,12 @@ green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_s
 
 | What | How | On the sample card |
 |---|---|---|
-| Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger). | front 121, back 154 labels; ~95 % read right (hand-checked front sheet) |
+| Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger); text inside a fitted part's outline is its marking. Designators read by eye on hand-placed parts win over the OCR. | front 121, back 154 labels; ~95 % read right (hand-checked front sheet) |
 | Repeated big parts (power MOSFETs, chokes, GDDR5 memory, tantalums) | Template matching of one measured example at four rotations; the example's geometry (pads, pin 1) carried to every match | 15 PDFN-8 MOSFETs, 5 chokes, 6 GDDR5, 5 tantalums |
 | Round capacitors | The bright aluminium top (or a value the OCR read on it) as a seed, then the silkscreen ring around it: printed on the board, so it gives the footprint's centre, while the top of a 9 mm can is shifted up to 1.4 mm by parallax. The stripe on the top is the negative lead. | 10 of 10 |
 | One-of-a-kind ICs and connectors | Placed by eye on a gridded crop (package, rough centre, angle read from the pin-1 mark), then fitted to the solder: the footprint's pads are slid over the solder mask until most of their copper lands on solder | 21 front, 10 back |
-| Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder | 24 |
-| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 764 hand-labelled rectangles says part, empty footprint or nothing | front 235, back 605 fitted |
+| Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder. The code runs along a SOT's long side, which gives its turn (the solder alone often picks a wrong one) | 21 |
+| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 1172 hand-labelled rectangles says part, empty footprint or nothing | front 228, back 511 fitted |
 | PCIe edge | The library footprint fitted to the gold fingers found in the scan | 81 fingers, pitch 1.0025 mm |
 | BGA balls | Measured on the card's two empty GDDR5 footprints (bare balls): 17 rows x 10 columns, 0.8 mm; the footprint is generated from that ball map | fitted to 0.018 mm |
 
@@ -48,10 +48,18 @@ to the next, so a netlist made from one version still points at the right parts.
 
 ## Checked how
 
-Six crops (three per side) counted by eye on the overlays: 74 fitted chips, 62 found right
-(recall 84 %), 6 false finds (precision 91 %); 11 of 12 ICs and big parts right. The crowded
-crops are the weak ones (69-77 % recall): black 0402 resistors side by side, chips squeezed
-between others. Labels on the parts in those crops: 10 of 14 right.
+Six crops (three per side, three of them crowded) counted by eye on the overlays, after the
+last training: 81 fitted chips, 70 found (recall 86 %), no false finds, 2 found at the wrong
+size (precision 97 %); 11 of 12 ICs and big parts right. An earlier model, trained without the
+crowded crops, found 84 % at 91 % precision: it took many empty footprints for fitted parts.
+What is still missed: black 0402 resistors side by side, chips squeezed between others, and a
+few big resistors with printed values (found by their code instead, sometimes at the wrong
+size).
+
+Counts on the sample card: front 287 fitted parts (228 0402 to 2512 chips) and 228 empty
+footprints; back 537 fitted (511 chips) and 139 empty. Of the labels the OCR read, 40 on the
+front and 68 on the back stay unpaired; most belong to empty transistor footprints (not
+listed, see below).
 
 ![Back: rows of 1206 capacitors cut apart, a tantalum-free corner, the uP1962S, B3103 MOSFETs and
 the empty transistor footprints on the right (not listed: no marking, no body)](img/parts_back.jpg)
@@ -87,13 +95,14 @@ Needs OpenCV, NumPy, SciPy, scikit-image, scikit-learn, RapidOCR (with onnxrunti
   `graphics-card-back-v3`), squared with `square.py`. Read once at half size (about 1.3 GB as an
   array per side, kept in `--work`).
 - OCR at three scales: about 4 minutes per side on 4 cores, kept in `--work`.
-- The classifier is trained from `tools/parts_labels.json` (757 hand-labelled rectangles on both
+- The classifier is trained from `tools/parts_labels.json` (1172 hand-labelled rectangles on both
   sides of the sample card, with the side, the rectangle in side mm and the class) the first time
   it is needed: about 7 s, deterministic (fixed seed). Training crops the labelled regions out of
   both sides, so the first run needs the other side's half-size array too (`--other-half`; it is
   written by the other side's run, or by any run on that side). The trained model is a pickle
   kept in `--model-cache` (default `--work/parts_model.pkl`): it is made on your machine and
-  never committed. Cross-validated on the labels: fitted part precision 0.92, recall 0.92.
+  never committed. Cross-validated on the labels: fitted part precision 0.96, recall 0.88
+  (the labels are mostly from crowded crops, the hard cases).
 - After that a side takes about a minute (10 cores).
 - `ids_<side>.json` in `--work` keeps part ids stable between runs.
 

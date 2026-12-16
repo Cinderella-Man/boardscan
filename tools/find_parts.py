@@ -711,7 +711,7 @@ SAMPLE_CARD_SEEDS = {
 PACKAGE_SIZE = {"GPU BGA": (39.9, 39.8), "inductor 5x5": (5.2, 5.2)}
 
 # SOT codes printed on the sample card's small transistors and diodes (see marked_parts)
-SAMPLE_CARD_SOT_CODES = r"(K72|^K7\d|^WM$|^1P$|^L43|^138|^76\w?$)"
+SAMPLE_CARD_SOT_CODES = r"(K72|^K7\d|^WM$|^1P$|^L?43\w?$|^138|^76\w?$)"
 
 
 def local_metal(img, x_mm, y_mm, px_mm, r_mm=8.0):
@@ -823,16 +823,25 @@ def pair_designators(parts, labels, max_mm=3.0):
         kind = KIND_OF_PREFIX.get(prefix_of(lb["text"]))
         for j, p in enumerate(parts):
             pk = p.get("kind")
-            ok = (kind == pk) or (kind in ("R", "C", "L", "D", "F") and pk in ("R", "C", "L", "D", "F") and p.get("how", "").startswith("two-terminal"))
+            chipfam = ("R", "C", "L", "D", "F")
+            semis = ("D", "Q", "U")      # a SOT-23 or a DFN may hold a diode, a transistor or an IC
+            small_semi = p.get("package", "").startswith(("SOT", "DFN", "QFN-16", "QFN-20"))
+            ok = (kind == pk) or (kind in chipfam and pk in chipfam and p.get("how", "").startswith("two-terminal")) \
+                or (kind in semis and pk in semis and small_semi)
             if not ok:
                 continue
             d = edge_distance(p, lb["x_mm"], lb["y_mm"])
-            if d > max_mm + 0.15 * max(p["w_mm"], p["h_mm"]):
-                continue
             # a matching kind (C on a capacitor) is worth half a millimetre; an empty
             # footprint is a poorer home for a label than a part
             # a diode or inductor label on a chip with a ceramic-coloured body is unlikely
-            miss = 0.0 if kind == pk else 1.5 if (kind in ("D", "L") and pk == "C") else 0.5
+            # (R and C are told apart by body colour only, so mixing them costs little; a diode
+            # or inductor label on a chip is unlikely, more so on a ceramic-coloured one). A
+            # mismatch counts against the distance limit, so a far label of the wrong kind
+            # stays unpaired rather than land on a neighbour (D5 on a capacitor 2.5 mm away)
+            miss = (0.0 if kind == pk else 1.5 if (kind in ("D", "L") and pk == "C")
+                    else 1.0 if (kind in ("D", "L") and pk == "R") else 0.3)
+            if d + miss > max_mm + 0.15 * max(p["w_mm"], p["h_mm"]):
+                continue
             cand.append((d + miss + (0.0 if p.get("populated", True) else 0.8), i, j))
     # big parts carry their labels farther out
     cand = [(c - (0.3 if parts[j]["w_mm"] * parts[j]["h_mm"] > 20 else 0.0), i, j) for c, i, j in cand]
@@ -921,7 +930,10 @@ def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_scor
             axes = (90,) if m.get("vertical") else (0,) if "vertical" in m else (0, 90)
             tries = [(F.chip_footprint(c, "R"), c, a) for c in sizes for a in axes]
         else:
-            tries = [(F.PACKAGES[p], p, a) for p in packages for a in (0, 90, 180, 270)]
+            # the code runs along the body's long side, which is vertical at KiCad's angle 0
+            # for SOT-23, SOT-23-5/6 and SOT-363 (the solder alone often prefers a wrong turn)
+            angles = (0, 180) if m.get("vertical") else (90, 270) if "vertical" in m else (0, 90, 180, 270)
+            tries = [(F.PACKAGES[p], p, a) for p in packages for a in angles]
         lm = local_metal(img, m["x_mm"], m["y_mm"], px_mm, r_mm=4.5)
         fits = []
         for n, (fid, pkg, a) in enumerate(tries):
@@ -934,7 +946,7 @@ def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_scor
         top = max(f[0] for f in fits)
         # a small chip fits inside a big one's solder: take the biggest that fits nearly as well
         best = max(fits, key=lambda f: (f[0] >= 0.9 * top, f[1] if resistor else f[0], f[0]))
-        need = min_score + (0.1 if t.isdigit() else 0.0)       # digits alone may be a silk fragment
+        need = min_score + (0.1 if resistor and t.isdigit() else 0.0)   # a bare number may be a silk fragment
         if best[0] >= need:
             pkg, q = best[2]
             q.update(package=pkg, kind="R" if resistor else "Q" if pkg in ("SOT-23", "SOT-363") else "U",
@@ -1378,7 +1390,20 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         for p in parts:
             if inside(p, x, y):
                 p["designator"], p["designator_source"] = dsg, "hand (the label is half under the part)"
-    free = [l for l in labels if not any(p["designator"] == l["text"] for p in parts)]
+    # designators read by eye on the hand-placed parts win over the OCR; the OCR's reading of
+    # the same label (D6 read as D5, Q37 as Q371) is then dropped
+    for p in parts:
+        h = p.get("designator_hint")
+        if h and p["designator"] is None:
+            p["designator"], p["designator_source"] = h, "hand (read on the scan)"
+    hand = [p for p in parts if p["designator_source"] and p["designator_source"].startswith("hand")]
+    # text inside a fitted part's outline is its marking (an L43 on a SOT-23), not a label
+    bodies = [p for p in parts if p.get("populated", True) and not p.get("how", "").startswith("two-terminal")
+              and not p["package"].startswith(("CP radial", "PCIe"))]
+    labels = [l for l in labels if not any(inside(p, l["x_mm"], l["y_mm"], -0.2) for p in bodies)]
+    free = [l for l in labels if not any(p["designator"] == l["text"] for p in parts)
+            and not any(prefix_of(l["text"]) == prefix_of(p["designator"]) and edge_distance(p, l["x_mm"], l["y_mm"]) < 2.5
+                        for p in hand)]
     todo = [p for p in parts if p["designator"] is None]
     pairs, unpaired = pair_designators(todo, free)
     for i, j in pairs:
@@ -1390,11 +1415,7 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             todo[j]["kind"] = k
             todo[j]["footprint"] = F.chip_footprint(todo[j]["package"], k)
     for p in parts:
-        h = p.pop("designator_hint", None)
-        if h and p["designator"] is None and not any(q["designator"] == h for q in parts):
-            p["designator"], p["designator_source"] = h, "hand (read on the scan; the OCR missed it)"
-        elif h and p["designator"] != h:
-            p["designator_note"] = f"read by hand as {h}"
+        p.pop("designator_hint", None)
     return parts, [free[i] for i in unpaired]
 
 
