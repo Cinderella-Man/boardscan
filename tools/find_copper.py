@@ -54,6 +54,7 @@ EDGE_TEES = 3                           # a line this many traces end on is an e
 MAX_TEES = 2                            # a line this many trace ends land on takes no T-joins
 THROUGH_MM = 0.25                       # a back via this close to a front via (registered) is the same hole
 OUTLINE_MARGIN_MM = 0.3                 # tracks and vias this close to the board edge are dropped
+BODY_MAX_MM = 30.0                      # larger 'parts' (the card edge) aren't masked as bodies
 PAD_VIA_MM = 0.3                        # vias this close to a pad are listed with it (pad_vias)
 RIM_MM = 0.3                            # short lines centred this close to a via are its rim
 PASS_MIN_MM = 0.6                       # only lines this long can show that a via is false
@@ -487,8 +488,9 @@ def _tile_nodes(args):
     X0, Y0, X1, Y1 = max(0, x0 - MARGIN), max(0, y0 - MARGIN), min(W, x1 + MARGIN), min(H, y1 + MARGIN)
     bgr = IMG[Y0:Y1, X0:X1]
     metal = metal_mask(bgr, px_mm)
-    _, _, mask, bright = surface(bgr, px_mm)
-    clear = cv2.distanceTransform((~(bright | metal)).astype(np.uint8), cv2.DIST_L2, 5)
+    L, chroma, mask, bright = surface(bgr, px_mm)
+    copper = (chroma > 20) & (L > 20)                  # exposed copper: drain tabs, rings
+    clear = cv2.distanceTransform((~(bright | metal | copper)).astype(np.uint8), cv2.DIST_L2, 5)
     vias = find_vias(bgr, px_mm, mask & ~metal, clear)
     vias = [(x + X0, y + Y0, r, k) for x, y, r, k in vias if x0 <= x + X0 < x1 and y0 <= y + Y0 < y1]
     return x0, y0, metal[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0], vias
@@ -833,8 +835,10 @@ def body_mask(parts_json, region, shape, px_mm_full=PX_MM_FULL, shrink_mm=0.15):
     parts = json.load(open(parts_json))['parts']
     for p in parts:
         w, h = p.get('w_mm') or 0, p.get('h_mm') or 0
-        if w <= 2 * shrink_mm or h <= 2 * shrink_mm:
-            continue
+        if w <= 2 * shrink_mm or h <= 2 * shrink_mm or max(w, h) > BODY_MAX_MM:
+            continue                                   # the card-edge connector is not a body
+        if p.get('populated') is False:
+            continue                                   # an empty footprint: its copper shows
         c = ((p['x_mm'] * px_mm_full - 0.5) / 2 - region[0], (p['y_mm'] * px_mm_full - 0.5) / 2 - region[1])
         sz = ((w - 2 * shrink_mm) * px_mm_full / 2, (h - 2 * shrink_mm) * px_mm_full / 2)
         box = cv2.boxPoints((c, sz, p.get('angle_deg') or 0)).astype(np.int32)
@@ -926,6 +930,17 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
         segs = [sg for sg, a, b in zip(segs, ok1, ok2) if a and b]
         widths = [w for w, a, b in zip(widths, ok1, ok2) if a and b]
         vias = [v for v, o in zip(vias, okv) if o]
+    if parts:                                   # part tops: markings, dimples, edges
+        body = body_mask(parts, region, metal.shape, px_mm_full)
+        H_, W_ = body.shape
+        inb = [body[min(H_ - 1, max(0, int(round((sg[1] + sg[3]) / 2)))), min(W_ - 1, max(0, int(round((sg[0] + sg[2]) / 2))))]
+               for sg in segs]
+        okv = [not body[min(H_ - 1, v[1]), min(W_ - 1, v[0])] for v in vias]
+        log(f"on part bodies: {sum(inb)} segments, {len(vias) - sum(okv)} vias")
+        segs = [sg for sg, b in zip(segs, inb) if not b]
+        widths = [w for w, b in zip(widths, inb) if not b]
+        vias = [v for v, o in zip(vias, okv) if o]
+        del body
     keep = uncross(segs, CROSS_END_MM * px_mm)
     log(f"segments crossing others dropped: {len(segs) - len(keep)}")
     segs, widths = [segs[i] for i in keep], [widths[i] for i in keep]

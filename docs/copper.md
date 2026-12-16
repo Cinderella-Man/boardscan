@@ -154,16 +154,22 @@ from the image's top-left corner):
 
 The board is a GP106 graphics card, 200 x 111 mm.
 
+With `--tall`, `--outline` and `--parts` (session B's part bodies, empty footprints kept):
+
 | | front (component side) | back |
 |---|---|---|
-| tracks | 6383 segments, 9.7 m | 2966 segments, 3.2 m |
+| tracks | 5440 segments, 9.0 m | 2946 segments, 3.2 m |
 | pads | 3247 | 4021 |
-| vias | 2141 | 3037 |
-| groups | 7216, largest 21 items | 7488, largest 24 items |
-| groups with 2 or more pads and vias | 374 | 404 |
-| track ends: at a pad / at a via / open | 564 / 173 / 5679 | 467 / 186 / 2580 |
-| pads with vias within 0.3 mm | 743 | 793 |
+| vias | 1964 | 3007 |
+| groups | 6758, largest 21 items | 7477, largest 24 items |
+| groups with 2 or more pads and vias | 341 | 392 |
+| track ends: at a pad / at a via / open | 476 / 145 / 4906 | 454 / 185 / 2564 |
+| pads with vias within 0.3 mm | 714 | 773 |
 | crest width p10 / p50 / p90 | 0.024 / 0.040 / 0.063 mm | 0.024 / 0.040 / 0.056 mm |
+
+Part bodies take 5408 segments and 302 vias off the front: markings on the memory chips and
+MOSFETs, almost all of them in groups that were already dropped as lonely. Without `--parts`
+the front has 6383 tracks (9.7 m) and 2141 vias.
 
 ![front: every group in its own colour](img/copper_front.jpg)
 
@@ -222,11 +228,11 @@ Small vias of 0.2 mm on the front, with only a faint rim, are the ones most ofte
 
 ### Vias on both sides
 
-Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). 656
-are within 0.25 mm of a front via (median 0.085 mm), out of 2141 front and 3037 back vias.
+Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). 640
+are within 0.25 mm of a front via (median 0.085 mm), out of 1964 front and 3007 back vias.
 
 To estimate chance matches, the back was shifted by 0.7 mm diagonally (shifts along x or y line
-up the 1 mm via grids). That gives 128-163 matches, so about 500 of the pairs are real through
+up the 1 mm via grids). That gives 118-155 matches, so about 500 of the pairs are real through
 vias.
 
 ## Limits
