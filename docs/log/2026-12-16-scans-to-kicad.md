@@ -78,8 +78,13 @@ the board's height at that photo, from the height map. Merged that way (front v3
 gone and the photos sit 5.5 px (median) off the stage's grid, closer than any scan before, but
 the far-apart seam points still don't drop (714 against 596): almost all of them are parts about
 1.2 mm tall cut by a seam. So the published front stays; v3 is the one with one scale
-throughout. (These seam numbers are re-audited: `seam_audit.py` had been measuring later points
-on photos it had already darkened; see the README.)
+throughout. What did help: keeping every part from about 1 mm up whole (`heightseams.py --tall
+1.0` instead of 2.5) on the published front's own photos and placement took those points from
+596 to 474 (50 px or more: 43 to 30) and looks better side by side; that is the published front
+v2. Moving seams to where the photos agree cut them further but made the moved strips softer,
+because each photo is sharpest near its centre. (These seam numbers are re-audited:
+`seam_audit.py` had been measuring later points on photos it had already darkened; see the
+README.)
 
 **A shifted control must avoid the grid.** Counting vias that match across the two sides by
 chance (shift one side, count again), a shift of 0.7 mm gave far too many chance matches. The
