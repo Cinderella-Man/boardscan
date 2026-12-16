@@ -17,8 +17,10 @@ back maps onto the front), [parts.md](parts.md) (parts, footprints and designato
   footprints, pads with nothing fitted, are placed too and marked DNP, because copper still
   runs to them;
 - the copper traces seen on both outer layers as tracks, and the vias;
-- nets: everything that touches is joined (tracks to tracks, tracks to pads, vias to both
-  layers), and each connected group becomes a net named after its first pad;
+- nets: everything that touches is joined (tracks to tracks, tracks to pads by the pad's real
+  shape, a via to a pad only when it sits in it, vias to both layers), and each connected group
+  becomes a net named after its first pad. A track that runs from one pad of a part to another
+  pad of the same part joins nothing: it is the part's edge or a line seen under it;
 - both scans as reference images on their own layers (`Scan.Front`, `Scan.Back`, the back
   mirrored into place), so you can check anything against the photo and trace more by hand.
 
@@ -28,8 +30,8 @@ schematic has the board's connectivity without a single wire. It is a starting p
 hand, not a readable diagram. `--region` cuts out one section and `--side` one side. A net that
 reaches only one pin on the sheet (a trace that goes out of sight) gets no label, unless
 `--all-labels`; empty footprints and plain holes are left out unless `--dnp`. On the sample
-card the whole-card schematic (936 symbols) gives, through KiCad's own netlist export, exactly
-the board's 194 nets that join two or more fitted pins.
+card the whole-card schematic (948 symbols) gives, through KiCad's own netlist export, exactly
+the board's 71 nets that join two or more fitted pins.
 
 ## Running it
 
@@ -82,8 +84,14 @@ copper tool finds those, the pads and the vias, but:
   Of the front's 6,992 trace ends, 6,236 end at neither a pad nor a via.
 
 So the nets the outer layers give are small pieces. With both sides' parts, copper (10,660
-tracks) and vias (4,564), 235 nets join two or more pads; the copper tool's own grouping finds a
-similar number (128 on the front, 76 on the back). Real connectivity needs either probing, with a meter or a spring-loaded probe on
+tracks) and vias (6,889), 90 nets join two or more pads (71 of them between fitted parts).
+
+Joining has to be strict, or it makes up connections. Testing against a pad's bounding box
+instead of its shape let the vias between a memory chip's balls chain 62 balls into one "net";
+tracks running under a part joined its two pads. The report (`--report`) lists the joins that
+are almost always wrong, to look at first: a two-pad part with both pads on one net, and a
+transistor whose gate shares a net with another pin. On the sample card 8 are left, among them
+five power MOSFETs whose gate traces pass right by their drain pads. Real connectivity needs either probing, with a meter or a spring-loaded probe on
 the CNC (see [research/pcb-reverse-engineering.md](research/pcb-reverse-engineering.md)), or
 the inner layers.
 
