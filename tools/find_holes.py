@@ -48,6 +48,7 @@ class Scan:
                 im.tiffsave(tif, tile=True, tile_width=512, tile_height=512,
                             compression="jpeg", Q=95, bigtiff=True)
             path = tif
+        self.path_used = path
         self.im = pyvips.Image.new_from_file(path)
         self.W, self.H = self.im.width, self.im.height
 
@@ -139,8 +140,22 @@ def big_candidates(small, card, f, min_mm=0.7, max_mm=10.5):
                         round(rnd, 2)))
 
     comps(copper, "ring", 0.6)
+    # copper in shade (the J10 rings under the connector's body): duller, kept only if round
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    hue = np.degrees(np.arctan2(b, a))
+    dim = (np.hypot(a, b) > 10) & (hue > 15) & (hue < 75) & (L > 18) & (L < 65) & ~copper
+    n_before = len(out)
+    comps(dim | copper, "ring", 0.75)
+    # keep only the new rings that aren't already there
+    new = out[n_before:]
+    del out[n_before:]
+    for c in new:
+        if all(math.hypot(c[1] - o[1], c[2] - o[2]) > 0.5 * max(c[3], o[3]) for o in out):
+            out.append(c)
     comps(bed_like(small) > 0, "bed", 0.7, fill=False)
-    comps(silver & ~(bed_like(small) > 0), "joint", 0.72, fill=False)
+    # smooth solder domes look like bed at 1/8 too; the texture test at full size
+    # (refine_round) tells a dome from the bed seen through a hole
+    comps(silver, "joint", 0.72, fill=False)
     return out
 
 
@@ -255,6 +270,8 @@ def refine_round(scan, kind, cx, cy, r0):
     res["inside_tex"] = float(np.std(Lc[core]))
     if kind == "bed" and res["inside_tex"] > 6:
         res["kind"] = kind = "joint"
+    elif kind == "joint" and res["inside_tex"] < 4:
+        res["kind"] = kind = "bed"
     if kind == "ring":
         # the hole: going outward from near the middle, where the copper starts
         xs, ys = ray_edges(copper_score(lab), lx, ly, 0.12 * r0, 0.97 * r0, outward_last=False)
@@ -279,7 +296,9 @@ def measure_big(scan, small, card, f):
         if res is None:
             continue
         # a circle that the edge doesn't follow: text, odd copper shapes
-        if res["rms_out"] > max(3.0, 0.06 * res["r_out"]) or res["cover_out"] < 0.6:
+        # (joints sit on square pads and slump: a looser fit is still a joint)
+        lim = 0.10 if res["kind"] == "joint" else 0.06
+        if res["rms_out"] > max(3.0, lim * res["r_out"]) or res["cover_out"] < 0.6:
             continue
         if kind == "ring" and "r_in" in res and (res["rms_in"] > max(3.0, 0.08 * res["r_in"])
                                                  or res["cover_in"] < 0.5):
@@ -391,6 +410,9 @@ def main():
     p.add_argument("--side", choices=("front", "back"), required=True)
     p.add_argument("--small", help="a 1/8 copy of the scan, if there is one (saves 20 s)")
     p.add_argument("--review", help="contact sheet of the big features (JPEG)")
+    p.add_argument("--no-vias", action="store_true", help="only the big round features")
+    p.add_argument("--min-p", type=float, default=0.5, help="via probability to keep (0.5)")
+    p.add_argument("--workers", type=int, default=8)
     args = p.parse_args()
     t0 = time.time()
     scan = Scan(args.scan)
@@ -399,6 +421,27 @@ def main():
     big = measure_big(scan, small, card, 8)
     big.sort(key=lambda d: ({"mounting": 0, "th_pad": 1, "unknown": 2, "via": 3}[d["class"]], d["cy"]))
     holes = [to_json(d, args.side) for d in big]
+    print(f"{args.side}: {len(holes)} big round features in {time.time() - t0:.0f} s", flush=True)
+    if not args.no_vias:
+        ys, xs = np.nonzero(card)
+        box = (int(xs.min() * 8), int(ys.min() * 8), int(xs.max() * 8 + 8), int(ys.max() * 8 + 8))
+        V, n_cand = find_vias(scan.path_used, box, min_p=args.min_p, workers=args.workers)
+        inside = cv2.erode(card, np.ones((3, 3), np.uint8))
+        keep = inside[np.clip((V[:, 1] / 8).astype(int), 0, card.shape[0] - 1),
+                      np.clip((V[:, 0] / 8).astype(int), 0, card.shape[1] - 1)] > 0
+        for d in big:          # not the dark middle of a big hole, nor a pin's tip in a joint
+            r = d["r_out"] if (d["kind"] == "joint" or d["class"] == "via") else 0.5 * d["r_out"]
+            keep &= np.hypot(V[:, 0] - d["cx"], V[:, 1] - d["cy"]) > r
+        V = V[keep]
+        print(f"{args.side}: {n_cand} via candidates, {len(V)} vias (p >= {args.min_p}) "
+              f"in {time.time() - t0:.0f} s", flush=True)
+        for x, y, prob, r, rms in V:
+            holes.append({"side": args.side, "x_mm": round(x / PX_PER_MM, 4), "y_mm": round(y / PX_PER_MM, 4),
+                          "d_mm": round(2 * r / PX_PER_MM, 3) if np.isfinite(r) else None,
+                          "kind": "via", "measured": "hole" if np.isfinite(r) else "candidate",
+                          "outer_mm": None, "x_px": round(float(x), 1), "y_px": round(float(y), 1),
+                          "fit_rms_px": round(float(rms), 2) if np.isfinite(rms) else None,
+                          "found_as": "cnn", "score": round(float(prob), 3)})
     from collections import Counter
     counts = Counter(h["kind"] for h in holes)
     print(f"{args.side}: {len(holes)} round features {dict(counts)} in {time.time() - t0:.0f} s")
@@ -407,6 +450,160 @@ def main():
                    "counts": dict(counts), "holes": holes}, fh, indent=1)
     if args.review:
         review_sheet(scan, big, args.review)
+
+
+
+def refine_via(lab, x, y, r0=18.0):
+    """Centre and radius of a via's hole (dark disc) in an L*a*b* crop, by a circle fit to
+    where its darkness ends, going out along rays. (x, y) is a rough centre in the crop.
+    -> (cx, cy, r, rms, cover) or None."""
+    L = lab[..., 0]
+    h, w = L.shape
+    for it in range(2):
+        yy, xx = np.mgrid[0:h, 0:w]
+        rr = np.hypot(xx - x, yy - y)
+        inner = L[rr < 0.6 * r0]
+        ring = L[(rr > 1.2 * r0) & (rr < 1.8 * r0)]
+        if len(inner) < 10 or len(ring) < 10:
+            return None
+        lo, hi = np.median(inner), np.percentile(ring, 75)
+        if hi - lo < 2:
+            return None
+        sc = np.clip((L - hi) / (lo - hi), -1, 2)          # 1 in the hole, 0 on the rim
+        xs, ys = ray_edges(sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
+        xs, ys = ray_edges(1 - sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
+        if len(xs) < 40:
+            return None
+        cx, cy, r, rms, keep = fit_circle(xs, ys)
+        if not (0.4 * r0 < r < 2.2 * r0) or math.hypot(cx - x, cy - y) > r0:
+            return None
+        x, y, r0 = cx, cy, r
+    return x, y, r0, rms, keep.sum() / 120
+
+
+# ---------------------------------------------------------------- vias
+VIA_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "via_cnn.onnx")
+VIA_HALF = 24                    # patches are 48 x 48 at half size (0.38 mm)
+
+
+def _ring_kernel(r0, r1):
+    R = int(np.ceil(r1)) + 1
+    yy, xx = np.mgrid[-R:R + 1, -R:R + 1]
+    m = ((np.hypot(xx, yy) >= r0) & (np.hypot(xx, yy) <= r1)).astype(np.float32)
+    return m / m.sum()
+
+
+def _via_tile(args):
+    """Candidates and their patches in one tile: local minima of the blurred L at half
+    size that are darker than a ring around them (three sizes), and a 48 x 48 patch at
+    half size around each."""
+    path, tx, ty, T, x_lim, y_lim = args
+    cv2.setNumThreads(1)
+    scan = Scan(path)
+    m = 64
+    rgb = scan.crop(tx - m, ty - m, T + 2 * m, T + 2 * m)
+    q = cv2.resize(rgb, ((T + 2 * m) // 2, (T + 2 * m) // 2), interpolation=cv2.INTER_AREA)
+    L = lab_of(q)[..., 0]
+    pts = []
+    for sig, r0, r1 in ((2.0, 7, 12), (3.0, 10, 16), (4.0, 13, 20)):
+        g = cv2.GaussianBlur(L, (0, 0), sig)
+        c = cv2.filter2D(g, -1, _ring_kernel(r0, r1)) - g
+        mn = cv2.erode(g, np.ones((2 * r0 + 1, 2 * r0 + 1), np.uint8))
+        for yq, xq in np.argwhere((g == mn) & (c > 1.5)):
+            fx, fy = tx - m + 2 * xq + 0.5, ty - m + 2 * yq + 0.5
+            if tx <= fx < min(tx + T, x_lim) and ty <= fy < min(ty + T, y_lim):
+                pts.append((fx, fy, float(c[yq, xq])))
+    pts = np.array(pts).reshape(-1, 3)
+    H = VIA_HALF
+    patches = np.zeros((len(pts), 2 * H, 2 * H, 3), np.uint8)
+    for k, (x, y, _) in enumerate(pts):
+        qx, qy = (x - (tx - m)) / 2 - 0.25, (y - (ty - m)) / 2 - 0.25
+        A = np.float32([[1, 0, qx - H + 0.5], [0, 1, qy - H + 0.5]])
+        patches[k] = cv2.warpAffine(q, A, (2 * H, 2 * H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    return pts, patches
+
+
+def via_input(patches):
+    """Network input: sqrt(L), a / 40, b / 40, as N x 3 x 48 x 48 float32."""
+    n = len(patches)
+    lab = cv2.cvtColor(patches.reshape(-1, patches.shape[2], 3), cv2.COLOR_RGB2LAB)
+    lab = lab.reshape(patches.shape).astype(np.float32)
+    return np.stack([np.sqrt(lab[..., 0] / 255), (lab[..., 1] - 128) / 40,
+                     (lab[..., 2] - 128) / 40], 1).reshape(n, 3, *patches.shape[1:3])
+
+
+def via_probability(patches, model=VIA_MODEL, batch=2048):
+    """The small CNN's probability that a via's hole sits in the middle of each patch,
+    averaged over four quarter turns."""
+    net = cv2.dnn.readNetFromONNX(model)
+    out = np.zeros(len(patches), np.float32)
+    for i in range(0, len(patches), batch):
+        x = via_input(patches[i:i + batch])
+        acc = 0
+        for k in range(4):
+            net.setInput(np.ascontiguousarray(np.rot90(x, k, (2, 3))))
+            acc = acc + 1 / (1 + np.exp(-net.forward().reshape(-1)))
+        out[i:i + batch] = acc / 4
+    return out
+
+
+def _nms(pts, rad):
+    from scipy.spatial import cKDTree
+    order = np.argsort(-pts[:, 2])
+    t = cKDTree(pts[order, :2])
+    keep = np.ones(len(order), bool)
+    for a in range(len(order)):
+        if keep[a]:
+            for b in t.query_ball_point(pts[order[a], :2], rad):
+                if b > a:
+                    keep[b] = False
+    return np.sort(order[keep])
+
+
+def _refine_vias(args):
+    path, pts = args
+    cv2.setNumThreads(1)
+    scan = Scan(path)
+    out = []
+    for x, y in pts:
+        n = 120
+        x0, y0 = int(x) - n // 2, int(y) - n // 2
+        lab = lab_of(cv2.GaussianBlur(scan.crop(x0, y0, n, n), (0, 0), 1.0))
+        r = refine_via(lab, x - x0, y - y0)
+        out.append((np.nan,) * 5 if r is None else (r[0] + x0, r[1] + y0, r[2], r[3], r[4]))
+    return out
+
+
+def _spawn():
+    """Worker processes are started fresh: forking after libvips has started its threads
+    in this process can hang the workers."""
+    import multiprocessing
+    return multiprocessing.get_context("spawn")
+
+
+def find_vias(path, box, min_p=0.5, workers=8, tile=4096, model=VIA_MODEL):
+    """All vias in box (x0, y0, x1, y1 full-size px) of the scan at `path`.
+    -> array of (x px, y px, probability, hole radius px or NaN, fit rms px or NaN)."""
+    from concurrent.futures import ProcessPoolExecutor
+    x0, y0, x1, y1 = box
+    jobs = [(path, tx, ty, tile, x1, y1) for ty in range(y0, y1, tile) for tx in range(x0, x1, tile)]
+    pts, patches = [], []
+    with ProcessPoolExecutor(workers, mp_context=_spawn()) as ex:
+        for p_, q_ in ex.map(_via_tile, jobs):
+            pts.append(p_); patches.append(q_)
+    pts, patches = np.concatenate(pts), np.concatenate(patches)
+    keep = _nms(pts, 0.2 * PX_PER_MM)                  # one candidate per 0.2 mm
+    pts, patches = pts[keep], patches[keep]
+    prob = via_probability(patches, model)
+    sel = np.flatnonzero(prob >= min_p)
+    chunks = [c for c in np.array_split(sel, max(1, workers * 4)) if len(c)]
+    with ProcessPoolExecutor(workers, mp_context=_spawn()) as ex:
+        R = np.array([r for rr in ex.map(_refine_vias, [(path, pts[c, :2]) for c in chunks])
+                      for r in rr]).reshape(-1, 5)
+    out = np.c_[pts[sel, :2], prob[sel], R[:, 2], R[:, 3]]
+    ok = np.isfinite(R[:, 0])
+    out[ok, :2] = R[ok, :2]
+    return out, len(pts)
 
 
 if __name__ == "__main__":

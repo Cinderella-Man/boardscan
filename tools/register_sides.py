@@ -177,6 +177,55 @@ def outline_side(scan, small, f, step_mm=0.1, eps_mm=0.02):
             "polygon": poly[:, 0, :].astype(np.float64), "width": width, "tex": tex}
 
 
+# ---------------------------------------------------------------- PCIe fingers
+def find_fingers(scan, edge_points, band_mm=0.8, up_mm=3.5):
+    """Centres of the card-edge fingers along the bottom tab, in full-size px.
+
+    The tab is the lowest part of the outline. In a band up_mm above its bottom edge, the
+    fingers (gold, dark in these scans) and the bare laminate between them (light) make a
+    square wave along x; the gaps are found between the half-way levels of a running
+    maximum and minimum, and each finger's centre is half-way between the gaps on either
+    side. -> (centres x px, band y px, pitch px from a straight line through the centres)"""
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d, minimum_filter1d
+    ymax = edge_points[:, 1].max()
+    tab = edge_points[edge_points[:, 1] > ymax - 0.3 * PX_PER_MM]
+    x0, x1 = int(tab[:, 0].min()) - 20, int(tab[:, 0].max()) + 20
+    yb = int(ymax - up_mm * PX_PER_MM)
+    hb = int(band_mm / 2 * PX_PER_MM)
+    strip = lab_of(scan.crop(x0, yb - hb, x1 - x0, 2 * hb))
+    prof = gaussian_filter1d(strip[..., 0].mean(0), 2)
+    chroma = gaussian_filter1d(np.hypot(strip[..., 1], strip[..., 2]).mean(0), 2)
+    w = int(1.2 * PX_PER_MM)
+    thr = (maximum_filter1d(prof, w) + minimum_filter1d(prof, w)) / 2
+    above = prof > thr
+    d = np.diff(above.astype(np.int8))
+    ups, downs = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+
+    def cross(j):                                  # sub-pixel crossing between j and j+1
+        a, b = prof[j] - thr[j], prof[j + 1] - thr[j + 1]
+        return j + a / (a - b + 1e-9)
+    gaps = []
+    for u in ups:
+        later = downs[downs > u]
+        if not len(later):
+            break
+        dn = later[0]
+        wmm = (dn - u) / PX_PER_MM
+        # a gap shows the yellow laminate; the bed in the key notch is grey
+        if 0.15 <= wmm <= 0.6 and np.median(chroma[u:dn + 1]) > 15:
+            gaps.append((cross(u), cross(dn)))
+    centres = []
+    for (a0, a1), (b0, b1) in zip(gaps[:-1], gaps[1:]):
+        wf = (b0 - a1) / PX_PER_MM
+        mid = slice(int(a1 + 0.25 * (b0 - a1)), int(b0 - 0.25 * (b0 - a1)) + 1)
+        if 0.5 <= wf <= 0.9 and np.mean(prof[mid]) < np.mean(thr[mid]) - 5:
+            centres.append(x0 + (a1 + b0) / 2)
+    c = np.array(centres)
+    k = np.round((c - c[0]) / PX_PER_MM)
+    pitch = np.polyfit(k, c, 1)[0] if len(c) > 2 else float("nan")
+    return c, float(yb), float(pitch)
+
+
 # ---------------------------------------------------------------- transform
 def mirror_similarity(src, dst, w=None):
     """dst ~ s R (mirror x) src + t, weighted least squares (Umeyama). -> 2x3 matrix."""
@@ -249,6 +298,72 @@ def fit_back_to_front(pf, pb, kf, kb, M0, tols=(1.5, 0.6, 0.3, 0.2)):
     return M, MA, pairs, log
 
 
+# ---------------------------------------------------------------- local correction
+class LocalField:
+    """A smooth correction on top of the affine: board mm -> extra (dx, dy) mm, from the
+    residuals of paired points, by Gaussian kernel regression (bandwidth h_mm) that fades
+    to no correction where there are no pairs (prior weight w0). Stored on a grid
+    (step_mm) and read back bilinearly, so it can be written to JSON."""
+
+    def __init__(self, pts, res, bounds, h_mm=3.0, step_mm=0.5, w0=0.3):
+        from scipy.spatial import cKDTree
+        self.h, self.w0 = h_mm, w0
+        x0, y0, x1, y1 = bounds
+        self.x0, self.y0, self.step = x0, y0, step_mm
+        gx = np.arange(x0, x1 + step_mm, step_mm)
+        gy = np.arange(y0, y1 + step_mm, step_mm)
+        G = np.stack(np.meshgrid(gx, gy), -1).reshape(-1, 2)
+        self.dx, self.dy = [f.reshape(len(gy), len(gx)) for f in self._regress(pts, res, G)]
+
+    def _regress(self, pts, res, q):
+        from scipy.spatial import cKDTree
+        t = cKDTree(pts)
+        out = np.zeros((len(q), 2))
+        wsum = np.full(len(q), self.w0)
+        for i, nb in enumerate(t.query_ball_point(q, 3 * self.h)):
+            if not nb:
+                continue
+            d2 = ((pts[nb] - q[i]) ** 2).sum(1)
+            w = np.exp(-d2 / (2 * self.h ** 2))
+            out[i] = (w[:, None] * res[nb]).sum(0)
+            wsum[i] += w.sum()
+        out /= wsum[:, None]
+        return out[:, 0], out[:, 1]
+
+    def __call__(self, p):
+        p = np.atleast_2d(p)
+        u = (p[:, 0] - self.x0) / self.step
+        v = (p[:, 1] - self.y0) / self.step
+        out = np.zeros_like(p, dtype=float)
+        for k, F in enumerate((self.dx, self.dy)):
+            out[:, k] = cv2.remap(F.astype(np.float32), u.astype(np.float32)[None],
+                                  v.astype(np.float32)[None], cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_REPLICATE)[0]
+        return out
+
+    def to_json(self):
+        return {"x0_mm": round(self.x0, 3), "y0_mm": round(self.y0, 3), "step_mm": self.step,
+                "h_mm": self.h, "dx_mm": np.round(self.dx, 4).tolist(),
+                "dy_mm": np.round(self.dy, 4).tolist()}
+
+
+def loo_rms(pts, res, h_mm, w0=0.3):
+    """Leave-one-out: each pair's residual predicted from all the others."""
+    from scipy.spatial import cKDTree
+    t = cKDTree(pts)
+    err = []
+    for i, nb in enumerate(t.query_ball_point(pts, 3 * h_mm)):
+        nb = [j for j in nb if j != i]
+        pred = np.zeros(2)
+        if nb:
+            d2 = ((pts[nb] - pts[i]) ** 2).sum(1)
+            w = np.exp(-d2 / (2 * h_mm ** 2))
+            pred = (w[:, None] * res[nb]).sum(0) / (w.sum() + w0)
+        err.append(np.hypot(*(res[i] - pred)))
+    err = np.array(err)
+    return float(np.sqrt(np.mean(err ** 2))), err
+
+
 # ---------------------------------------------------------------- pictures
 def back_on_front(back, M, x0, y0, n, f=1):
     """The back, mirrored and mapped onto a square of the front: front pixels x0..x0+n,
@@ -282,12 +397,12 @@ def draw_overview(small, f, polygon_px, holes, path, width=2400):
     col = {"mounting": (0, 0, 255), "th_pad": (0, 255, 255), "via": (255, 255, 0), "unknown": (255, 0, 255)}
     for h in holes:
         c = (int(h["x_mm"] * PX_PER_MM * s), int(h["y_mm"] * PX_PER_MM * s))
-        r = max(2, int(h["outer_mm"] / 2 * PX_PER_MM * s))
+        r = max(2, int((h["outer_mm"] or h["d_mm"] or 0.3) / 2 * PX_PER_MM * s))
         cv2.circle(view, c, r + 2, col[h["kind"]], 2 if h.get("seen") == "both" else 1, cv2.LINE_AA)
     cv2.imwrite(path, view, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
-def blend_spots(front, back, M, spots_mm, path, size_mm=3.0, tile=420):
+def blend_spots(front, back, M, spots_mm, path, size_mm=3.0, tile=420, field=None):
     """For each spot (board mm): the front, the back mapped onto it, and the two blended,
     at full size (100 %), shrunk to `tile` px for the sheet."""
     rows = []
@@ -295,7 +410,10 @@ def blend_spots(front, back, M, spots_mm, path, size_mm=3.0, tile=420):
     for (x, y, name) in spots_mm:
         x0, y0 = int(x * PX_PER_MM - n / 2), int(y * PX_PER_MM - n / 2)
         a = front.crop(x0, y0, n, n)
-        b = back_on_front(back, M, x0, y0, n)
+        Ml = M.copy()
+        if field is not None:          # the local correction is nearly constant over a spot
+            Ml[:, 2] += field(np.array([[x, y]]))[0]
+        b = back_on_front(back, Ml, x0, y0, n)
         bl = (a.astype(np.float32) * 0.5 + b.astype(np.float32) * 0.5).astype(np.uint8)
         row = [cv2.resize(cv2.cvtColor(im, cv2.COLOR_RGB2BGR), (tile, tile), interpolation=cv2.INTER_AREA)
                for im in (a, b, bl)]
@@ -337,64 +455,131 @@ def main():
               f"{len(holes)} holes; {time.time() - t0:.0f} s", flush=True)
 
     F, B = sides["front"], sides["back"]
-    pf = np.array([[h["x_mm"], h["y_mm"]] for h in F["holes"]])
-    pb = np.array([[h["x_mm"], h["y_mm"]] for h in B["holes"]])
-    kf = [h["kind"] for h in F["holes"]]
-    kb = [h["kind"] for h in B["holes"]]
-    # start: mirror left-right, line up the outlines' extents
+    pf = np.array([[h["x_mm"], h["y_mm"]] for h in F["holes"]]).reshape(-1, 2)
+    pb = np.array([[h["x_mm"], h["y_mm"]] for h in B["holes"]]).reshape(-1, 2)
+    kf = np.array([h["kind"] for h in F["holes"]])
+    kb = np.array([h["kind"] for h in B["holes"]])
+    bigf, bigb = np.flatnonzero(kf != "via"), np.flatnonzero(kb != "via")
+    viaf, viab = np.flatnonzero(kf == "via"), np.flatnonzero(kb == "via")
+
+    # 1. the big round features: mirror, line up the outlines' extents, then match and fit
     of, ob = F["outline"]["points"] / PX_PER_MM, B["outline"]["points"] / PX_PER_MM
     M0 = np.array([[-1, 0, of[:, 0].min() + ob[:, 0].max()], [0, 1, of[:, 1].min() - ob[:, 1].min()]])
-    MS, MA, pairs, log = fit_back_to_front(pf, pb, kf, kb, M0)
-    I = np.array([p_[0] for p_ in pairs]); J = np.array([p_[1] for p_ in pairs])
+    MS, MA, pairs, log = fit_back_to_front(pf[bigf], pb[bigb], list(kf[bigf]), list(kb[bigb]), M0)
+    I = bigf[[p_[0] for p_ in pairs]]; J = bigb[[p_[1] for p_ in pairs]]
+    for tol, n, rms in log:
+        print(f"  big holes within {tol} mm: {n} pairs, similarity rms {rms * 1000:.0f} µm")
     rs_ = np.hypot(*(apply(MS, pb[J]) - pf[I]).T)
     ra_ = np.hypot(*(apply(MA, pb[J]) - pf[I]).T)
-    for tol, n, rms in log:
-        print(f"  match within {tol} mm: {n} pairs, similarity rms {rms * 1000:.0f} µm")
     sx, sy, rot, sh = describe(MA)
-    print(f"  affine: rms {np.sqrt(np.mean(ra_ ** 2)) * 1000:.0f} µm, scale x {sx:.5f} y {sy:.5f}, "
-          f"turn {rot:+.4f}°, shear {sh:+.4f}°")
-    M = MA
+    print(f"  big holes, {len(I)} pairs: similarity {np.sqrt(np.mean(rs_ ** 2)) * 1000:.0f} µm, affine "
+          f"{np.sqrt(np.mean(ra_ ** 2)) * 1000:.0f} µm rms (scale x {sx:.5f} y {sy:.5f})")
 
-    # seen on both sides: any kind, mutual nearest within tol
-    both = match(pf, pb, M, args.tol_mm)
-    seen_f = {i: j for i, j, _ in both}
-    seen_b = {j: i for i, j, _ in both}
+    # 2. vias: through vias show on both sides; pair them with a tightening tolerance and a
+    # local correction that follows the scans' stitching errors
+    field = None
+    VI = VJ = np.array([], int)
+    bounds = (0.0, 0.0, max(of[:, 0].max(), 1.0) + 1, max(of[:, 1].max(), 1.0) + 1)
+    if len(viaf) and len(viab):
+        from scipy.spatial import cKDTree
+        qv = apply(MA, pb[viab])
+        for tol, h in ((0.3, 5.0), (0.15, 3.0), (0.08, 2.0)):
+            q = qv + (field(qv) if field else 0)
+            tf, tq = cKDTree(pf[viaf]), cKDTree(q)
+            d1, j1 = tq.query(pf[viaf]); d2, i2 = tf.query(q)
+            ii = np.flatnonzero((i2[j1] == np.arange(len(viaf))) & (d1 < tol))
+            VI, VJ = viaf[ii], viab[j1[ii]]
+            res = pf[VI] - qv[j1[ii]]
+            field = LocalField(qv[j1[ii]], res, bounds, h_mm=h)
+            print(f"  vias within {tol} mm: {len(ii)} pairs", flush=True)
+    # 3. one affine from every pair (big holes and through vias), then the local field on top
+    AI, AJ = np.concatenate([I, VI]).astype(int), np.concatenate([J, VJ]).astype(int)
+    MA2 = affine_fit(pb[AJ], pf[AI]) if len(AI) >= 6 else MA
+    MS2 = mirror_similarity(pb[AJ], pf[AI]) if len(AI) >= 6 else MS
+    q_all = apply(MA2, pb[AJ])
+    res_all = pf[AI] - q_all
+    stats = {}
+    big = np.arange(len(AI)) < len(I)
+    for name, sel in (("big_holes", big), ("vias", ~big), ("all", np.ones(len(AI), bool))):
+        if sel.sum():
+            stats[name] = {"pairs": int(sel.sum()),
+                           "affine_rms_mm": round(float(np.sqrt(np.mean((res_all[sel] ** 2).sum(1)))), 4),
+                           "similarity_rms_mm": round(float(np.sqrt(np.mean(
+                               ((pf[AI][sel] - apply(MS2, pb[AJ][sel])) ** 2).sum(1)))), 4)}
+    h_final = 2.0
+    field = LocalField(q_all, res_all, bounds, h_mm=h_final) if len(AI) >= 50 else None
+    if field is not None:
+        loo, err = loo_rms(q_all, res_all, h_final)
+        fit = np.hypot(*(res_all - field(q_all)).T)
+        stats["local"] = {"h_mm": h_final, "fit_rms_mm": round(float(np.sqrt(np.mean(fit ** 2))), 4),
+                          "leave_one_out_rms_mm": round(loo, 4),
+                          "leave_one_out_p90_mm": round(float(np.percentile(err, 90)), 4)}
+        lb = err[big] if big.sum() else np.array([np.nan])
+        stats["local"]["big_holes_leave_one_out_rms_mm"] = round(float(np.sqrt(np.mean(lb ** 2))), 4)
+    for k_, v_ in stats.items():
+        print(f"  {k_}: {v_}")
+    M = MA2
+    sx, sy, rot, sh = describe(M)
+
+    def to_board(pts):
+        q = apply(M, pts)
+        return q + field(q) if field is not None else q
+
+    # 4. seen on both sides: mutual nearest within tol (0.1 mm for vias), after the field
+    qb = to_board(pb) if len(pb) else pb
+    from scipy.spatial import cKDTree
+    seen_f, seen_b = {}, {}
+    if len(pf) and len(pb):
+        tf, tq = cKDTree(pf), cKDTree(qb)
+        d1, j1 = tq.query(pf); d2, i2 = tf.query(qb)
+        for i in range(len(pf)):
+            j = j1[i]
+            tol = 0.1 if (kf[i] == "via" or kb[j] == "via") else args.tol_mm
+            if i2[j] == i and d1[i] < tol:
+                seen_f[i] = j; seen_b[j] = i
     holes = []
     for i, h in enumerate(F["holes"]):
         h = dict(h, seen="both" if i in seen_f else "front", x_board_mm=h["x_mm"], y_board_mm=h["y_mm"])
+        if i in seen_f:
+            h["pair_dist_mm"] = round(float(np.hypot(*(qb[seen_f[i]] - pf[i]))), 4)
         holes.append(h)
-    qb = apply(M, pb)
     for j, h in enumerate(B["holes"]):
         h = dict(h, seen="both" if j in seen_b else "back",
                  x_board_mm=round(float(qb[j, 0]), 4), y_board_mm=round(float(qb[j, 1]), 4))
         if j in seen_b:
             h["pair_dist_mm"] = round(float(np.hypot(*(qb[j] - pf[seen_b[j]]))), 4)
         holes.append(h)
-    sxs, sys_, rots, shs = describe(MS)
+    sxs, sys_, rots, shs = describe(MS2)
+    ra_all = np.hypot(*res_all.T)
     out = {
         "side": "both", "image": {"front": os.path.basename(args.front), "back": os.path.basename(args.back)},
         "px_per_mm": PX_PER_MM,
         "back_to_front": {
             "matrix": np.round(M, 7).tolist(), "model": "affine",
-            "rms_mm": round(float(np.sqrt(np.mean(ra_ ** 2))), 4), "max_mm": round(float(ra_.max()), 4),
-            "points": int(len(pairs)),
+            "rms_mm": round(float(np.sqrt(np.mean(ra_all ** 2))), 4), "max_mm": round(float(ra_all.max()), 4),
+            "points": int(len(AI)),
             "scale_x": round(sx, 6), "scale_y": round(sy, 6), "turn_deg": round(rot, 5), "shear_deg": round(sh, 5),
-            "similarity": {"matrix": np.round(MS, 7).tolist(), "rms_mm": round(float(np.sqrt(np.mean(rs_ ** 2))), 4),
-                           "max_mm": round(float(rs_.max()), 4), "scale": round(sxs, 6), "turn_deg": round(rots, 5)},
-            "pairs": [{"front": [round(float(pf[i, 0]), 4), round(float(pf[i, 1]), 4)],
-                       "back": [round(float(pb[j, 0]), 4), round(float(pb[j, 1]), 4)], "kind": kf[i],
-                       "res_affine_mm": round(float(a), 4), "res_similarity_mm": round(float(s), 4)}
-                      for (i, j, _), a, s in zip(pairs, ra_, rs_)],
+            "similarity": {"matrix": np.round(MS2, 7).tolist(), "scale": round(sxs, 6), "turn_deg": round(rots, 5)},
+            "stats": stats,
+            "local_correction": dict(field.to_json(), note="add (dx, dy) read at the affine-mapped point "
+                                     "(bilinear on the grid) to get board mm") if field is not None else None,
+            "big_hole_pairs": [{"front": [round(float(pf[i, 0]), 4), round(float(pf[i, 1]), 4)],
+                                "back": [round(float(pb[j, 0]), 4), round(float(pb[j, 1]), 4)], "kind": str(kf[i]),
+                                "res_affine_mm": round(float(np.hypot(*(pf[i] - apply(M, pb[j:j + 1])[0]))), 4)}
+                               for i, j in zip(I, J)],
         },
         "outline_mm": {side: np.round(sides[side]["outline"]["polygon"] / PX_PER_MM, 4).tolist()
                        for side in ("front", "back")},
-        "outline_back_on_board_mm": np.round(apply(M, B["outline"]["polygon"] / PX_PER_MM), 4).tolist(),
+        "outline_back_on_board_mm": np.round(to_board(B["outline"]["polygon"] / PX_PER_MM), 4).tolist(),
         "holes": holes,
     }
     with open(args.out, "w") as fh:
         json.dump(out, fh, indent=1)
-    nb = sum(h["seen"] == "both" for h in holes if h["side"] == "front")
-    print(f"wrote {args.out}: {len(holes)} holes, {nb} seen on both sides; {time.time() - t0:.0f} s")
+    from collections import Counter
+    cb = Counter((h["kind"], h["seen"]) for h in holes)
+    print(f"wrote {args.out}: {len(holes)} holes; seen on both sides (front list): "
+          f"{dict((k_[0], v_) for k_, v_ in cb.items() if k_[1] == 'both')}; {time.time() - t0:.0f} s")
+    pairs = [(i, j, 0) for i, j in zip(I, J)]
 
     if args.review:
         os.makedirs(args.review, exist_ok=True)
@@ -415,7 +600,8 @@ def main():
             spots.append((pf[i, 0], pf[i, 1], kf[i]))
         pick = sorted(spots, key=lambda s: (s[0] + 3 * s[1]))
         pick = [pick[k] for k in np.linspace(0, len(pick) - 1, min(6, len(pick))).astype(int)]
-        blend_spots(F["scan"], B["scan"], M, pick, os.path.join(args.review, "registration_spots.jpg"))
+        blend_spots(F["scan"], B["scan"], M, pick, os.path.join(args.review, "registration_spots.jpg"),
+                    field=field)
 
 
 if __name__ == "__main__":
