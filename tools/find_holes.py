@@ -475,7 +475,7 @@ def refine_via(lab, x, y, r0=18.0):
         if len(xs) < 40:
             return None
         cx, cy, r, rms, keep = fit_circle(xs, ys)
-        if not (0.4 * r0 < r < 2.2 * r0) or math.hypot(cx - x, cy - y) > r0:
+        if not (0.4 * r0 < r < 2.2 * r0) or math.hypot(cx - x, cy - y) > 1.5 * r0:
             return None
         x, y, r0 = cx, cy, r
     return x, y, r0, rms, keep.sum() / 120
@@ -603,6 +603,8 @@ def find_vias(path, box, min_p=0.5, workers=8, tile=4096, model=VIA_MODEL):
     out = np.c_[pts[sel, :2], prob[sel], R[:, 2], R[:, 3]]
     ok = np.isfinite(R[:, 0])
     out[ok, :2] = R[ok, :2]
+    # a candidate beside a via's hole can be pulled onto the same hole: keep one
+    out = out[_nms(out[:, [0, 1, 2]], 0.08 * PX_PER_MM)]
     return out, len(pts)
 
 

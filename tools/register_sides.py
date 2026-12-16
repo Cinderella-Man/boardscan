@@ -98,6 +98,7 @@ def refine_edge(scan, pts, nrm, reach_mm=0.4, half_width_px=4, tile=2048):
     contrast = np.zeros(n)
     width = np.full(n, np.nan)
     tex = np.full(n, np.nan)
+    rim = np.full(n, np.nan)
     ts = np.arange(-reach, reach + 1)                      # along the normal, + = outward
     ws = np.arange(-half_width_px, half_width_px + 1)
     gx = (pts[:, 0] // tile).astype(int)
@@ -108,6 +109,8 @@ def refine_edge(scan, pts, nrm, reach_mm=0.4, half_width_px=4, tile=2048):
         x0, y0 = key[0] * tile - pad, key[1] * tile - pad
         rgb = scan.crop(x0, y0, tile + 2 * pad, tile + 2 * pad)
         lab = lab_of(rgb)
+        hue = np.degrees(np.arctan2(lab[..., 2], lab[..., 1]))
+        yellow = (np.hypot(lab[..., 1], lab[..., 2]) * ((hue > 55) & (hue < 110))).astype(np.float32)
         for i in idx:
             p, nv = pts[i], nrm[i]
             tv = np.array([-nv[1], nv[0]])
@@ -147,20 +150,53 @@ def refine_edge(scan, pts, nrm, reach_mm=0.4, half_width_px=4, tile=2048):
             # in focus there (a connector's latch, dirt on the board) is not bed
             o = (ts > t + 6) & (ts < t + 40)
             tex[i] = np.std(np.diff(prof[o, 0])) if o.sum() > 5 else 99
+            # the laminate: a board's cut edge shows a thin yellowish rim just inside it
+            ti = np.arange(-45, 2)
+            Xi = (p[0] - x0 + (t + ti) * nv[0]).astype(np.float32)
+            Yi = (p[1] - y0 + (t + ti) * nv[1]).astype(np.float32)
+            rim[i] = np.percentile(cv2.remap(yellow, Xi[None], Yi[None], cv2.INTER_LINEAR)[0], 90)
             out[i] = p + t * nv
-    return out, contrast, width, tex
+    return out, contrast, width, tex, rim
 
 
-def clean_edge(pts, nrm, ref, width, tex, max_width_px=62, max_tex=1.8, win=7, max_dev_px=8):
-    """Keep the refined edge points that are sharp, have smooth bed outside them, and agree
-    with their neighbours along the edge (dust and fibres stick out). -> boolean mask."""
+def clean_edge(pts, nrm, ref, width, tex, rim, max_width_px=62, max_tex=1.8, min_rim=8.0,
+               win=7, max_dev_px=8, max_island=15, min_gap=5):
+    """Keep the refined edge points that are sharp, have smooth bed outside them, show the
+    laminate's yellowish rim inside them (a dirt speck on the bed, a connector's housing or
+    latch, a label's overhang don't), and agree with their neighbours along the edge (dust
+    and fibres stick out). -> boolean mask."""
     t = np.sum((ref - pts) * nrm, 1)
-    ok = np.isfinite(t) & (width < max_width_px) & (tex < max_tex)
+    # the rim, also as a running median over about 1 mm, so a few lucky points on a
+    # connector's dusty housing don't count
+    from scipy.ndimage import median_filter
+    rim_s = median_filter(np.nan_to_num(rim, nan=0.0), size=11, mode="wrap")
+    ok = np.isfinite(t) & (width < max_width_px) & (tex < max_tex) & (rim >= min_rim) & \
+        (rim_s >= min_rim)
     idx = np.flatnonzero(ok)
     tt = t[idx]
     n = len(tt)
     med = np.array([np.median(tt[np.arange(i - win // 2, i + win // 2 + 1) % n]) for i in range(n)])
     ok[idx[np.abs(tt - med) > max_dev_px]] = False
+    # short islands of kept points between rejected stretches (a latch's dusty lower edge
+    # in a connector's cut-out) are not the board's edge either
+    n = len(ok)
+    if ok.any() and not ok.all():
+        start = np.flatnonzero(~ok)[0]
+        o = np.roll(ok, -start)
+        runs, k = [], 0
+        while k < n:
+            j = k
+            while j < n and o[j] == o[k]:
+                j += 1
+            runs.append([o[k], k, j])
+            k = j
+        for r in range(len(runs)):
+            val, a, b = runs[r]
+            if val and b - a <= max_island and \
+                    runs[r - 1][2] - runs[r - 1][1] >= min_gap and \
+                    runs[(r + 1) % len(runs)][2] - runs[(r + 1) % len(runs)][1] >= min_gap:
+                o[a:b] = False
+        ok = np.roll(o, start)
     return ok
 
 
@@ -169,8 +205,8 @@ def outline_side(scan, small, f, step_mm=0.1, eps_mm=0.02):
     (px), the simplified polygon (px) and counts."""
     card = smooth_card(card_mask(small), f)
     pts, nrm = contour_points(card, f, step_mm)
-    ref, contrast, width, tex = refine_edge(scan, pts, nrm)
-    ok = clean_edge(pts, nrm, ref, width, tex)
+    ref, contrast, width, tex, rim = refine_edge(scan, pts, nrm)
+    ok = clean_edge(pts, nrm, ref, width, tex, rim)
     good = ref[ok]
     poly = cv2.approxPolyDP(good.astype(np.float32).reshape(-1, 1, 2), eps_mm * PX_PER_MM, True)
     return {"coarse": pts, "normals": nrm, "refined": ref, "ok": ok, "points": good,
