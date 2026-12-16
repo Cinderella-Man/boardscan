@@ -288,6 +288,53 @@ def check_polarity(board, smap, scans):
     return out
 
 
+# ---------------------------------------------------------------- pin 1
+def check_pin1(board, smap, parts_paths, tol_frac=0.25):
+    """find_parts.py records where pin 1 is for the parts whose orientation it read (a
+    package's dot or dimple, a silkscreen triangle, the marking's reading direction; for ICs
+    read by eye). The board's pad 1 of the same part (the nearest footprint of that side) must
+    land there: within tol_frac of the part's longer side, at least 0.3 mm."""
+    import pcbnew
+    from scipy.spatial import cKDTree
+    fps = {"front": [], "back": []}
+    for f in board.GetFootprints():
+        side = "back" if f.GetLayer() == pcbnew.B_Cu else "front"
+        c = smap.to_px(side, [f.GetPosition().x / 1e6, f.GetPosition().y / 1e6])[0] / PX_PER_MM
+        fps[side].append((c, f))
+    out = []
+    for side, path in zip(("front", "back"), parts_paths):
+        if not fps[side]:
+            continue
+        tree = cKDTree(np.array([c for c, _ in fps[side]]))
+        for q in json.load(open(path))["parts"]:
+            if not q.get("pin1") or len(q.get("pads") or []) < 3:
+                continue
+            # the footprint with the part's designator, else the one nearest its pin 1 among
+            # those near its centre
+            byref = [j for j, (_, f) in enumerate(fps[side]) if q.get("designator") and
+                     f.GetReference() == q["designator"]]
+            near = byref or tree.query_ball_point([q["x_mm"], q["y_mm"]], 1.5)
+            if not near:
+                continue
+            best = None
+            for j in near:
+                f = fps[side][j][1]
+                p1 = [pd for pd in f.Pads() if pd.GetNumber() == "1"]
+                if not p1:
+                    continue
+                pos = smap.to_px(side, [p1[0].GetPosition().x / 1e6, p1[0].GetPosition().y / 1e6])[0] / PX_PER_MM
+                d = float(np.hypot(*(pos - np.array(q["pin1"]))))
+                if best is None or d < best[0]:
+                    best = (d, f.GetReference(), pos)
+            if best is None:
+                continue
+            tol = max(0.3, tol_frac * max(q["w_mm"], q["h_mm"]))
+            out.append({"ref": best[1], "designator": q.get("designator"), "package": q.get("package"),
+                        "side": side, "pad1_to_pin1_mm": round(best[0], 3), "tolerance_mm": round(tol, 2),
+                        "ok": bool(best[0] <= tol)})
+    return out
+
+
 # ---------------------------------------------------------------- tracks
 def _track_tile(args):
     """Ridge contrast of the track pieces in one tile: |L on the track's middle half - L just
@@ -507,6 +554,8 @@ def main():
     p.add_argument("--origin", default="30,30", help="board2kicad's sheet origin in mm (30,30)")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--worst", type=int, default=40)
+    p.add_argument("--parts", nargs=2, metavar=("FRONT", "BACK"),
+                   help="find_parts.py's parts files: pad 1 against where it read pin 1")
     args = p.parse_args()
     t0 = time.time()
     os.makedirs(args.out_dir, exist_ok=True)
@@ -572,6 +621,12 @@ def main():
                            "mismatch": [r["ref"] for r in pol if not r["ok"]],
                            "unsure": [r["ref"] for r in pol if not r["sure"]]}
     print(f"polarity: {summary['polarity']}", flush=True)
+    pin1 = check_pin1(board, smap, args.parts) if args.parts else []
+    if pin1:
+        summary["pin1"] = {"checked": len(pin1), "ok": sum(r["ok"] for r in pin1),
+                           "mismatch": [r["ref"] for r in pin1 if not r["ok"]],
+                           "pad1_to_pin1_median_mm": round(float(np.median([r["pad1_to_pin1_mm"] for r in pin1])), 3)}
+        print(f"pin 1: {summary['pin1']}", flush=True)
     trk = check_tracks(board, smap, scans, workers=args.workers)
     for t in trk:
         t["no_ridge"] = bool(t["ridge"] < 4 and t["ridge"] < 1.5 * t["control"])
@@ -590,7 +645,8 @@ def main():
     track_sheet(board, smap, scans, sorted(bad, key=lambda t: -t["length_mm"])[:32],
                 os.path.join(args.out_dir, "board_check_tracks.jpg"))
     with open(os.path.join(args.out_dir, "board_check.json"), "w") as fh:
-        json.dump({"summary": summary, "parts": rows, "polarity": pol, "tracks": trk}, fh, indent=1)
+        json.dump({"summary": summary, "parts": rows, "polarity": pol, "pin1": pin1, "tracks": trk}, fh,
+                  indent=1)
     print(json.dumps({k: (len(v) if isinstance(v, list) else v) for k, v in summary["suspects"].items()}))
     contact_sheet([parts[i] for i in worst], [results[i] for i in worst], scans, smap,
                   os.path.join(args.out_dir, "board_check_worst.jpg"))
