@@ -52,7 +52,9 @@ HUG_MM, HUG_SHARE = 0.25, 0.7           # a line this close beside a bright edge
 UNCROSS_MANY = 4                        # a line crossing this many others is an outline or a seam
 CROSS_END_MM = 0.08                     # crossings closer than this to an end are joints, not crossings
 FLANK_MM = 0.15                         # parallel ridges closer than this are one trace's two edges
+JOIN_OFFSET_MM = 0.05                    # two pieces this far apart across their line can still be one trace
 GAP_MM = 0.35                           # and for this long anywhere else (dust, a faint stretch)
+CORNER_MM = 0.12                        # a bend's halves may stop this short of the corner
 SILK_GAP_MM = 0.6                       # a trace may vanish under silkscreen for this long
 TEE_MIN_MM = 0.5                        # shorter pieces don't make T-joins
 EDGE_TEES = 3                           # a line this many traces end on is an edge: dropped
@@ -378,7 +380,7 @@ def join_across(segs, bright, px_mm, gap_mm=SILK_GAP_MM):
         order = np.argsort(o)
         for k, ii in enumerate(order):
             for jj in order[k + 1:]:
-                if o[jj] - o[ii] > 2.5:
+                if o[jj] - o[ii] > JOIN_OFFSET_MM * px_mm:
                     break
                 for p_, q_ in ((ii, jj), (jj, ii)):
                     g = lo[q_] - hi[p_]
@@ -433,6 +435,69 @@ def merge_flanks(segs, widths, px_mm, max_mm=None):
             out_s.append(segs[i])
             out_w.append(widths[i])
     return out_s, out_w
+
+
+def corner_joins(segs, bright, px_mm):
+    """Bends whose two halves stop short of the corner, and traces that turn under
+    silkscreen: two free ends of segments at different angles whose lines meet just ahead of
+    both ends (within CORNER_MM, or SILK_GAP_MM when the way to the corner is mostly under
+    bright print). Only mutual best pairs. Returns the missing pieces as new segments, end ->
+    corner -> end, and the pairs of segment indices to join (corners can be too tight for the
+    bend rule, which wants exactly two ends in one spot)."""
+    from scipy.spatial import cKDTree
+    n = len(segs)
+    if n < 2:
+        return [], []
+    A = np.array([sg[:4] for sg in segs], float)
+    E = np.concatenate([A[:, :2], A[:, 2:]])
+    owner = np.concatenate([np.arange(n), np.arange(n)])
+    d = A[:, 2:] - A[:, :2]
+    L = np.hypot(d[:, 0], d[:, 1]) + 1e-9
+    u = d / L[:, None]
+    out_dir = np.concatenate([-u, u])                        # pointing out of the segment
+    tree = cKDTree(E)
+    join_px = JOIN_MM * px_mm + 1.5
+    free = np.array([len(tree.query_ball_point(E[k], join_px)) == 1 for k in range(2 * n)])
+    H, W = bright.shape
+    near, far = CORNER_MM * px_mm, SILK_GAP_MM * px_mm
+
+    def under_print(p, q):
+        ts = np.linspace(0, 1, 8)[1:-1]
+        xs = np.clip(np.round(p[0] + (q[0] - p[0]) * ts).astype(int), 0, W - 1)
+        ys = np.clip(np.round(p[1] + (q[1] - p[1]) * ts).astype(int), 0, H - 1)
+        return bright[ys, xs].mean() >= 0.5
+
+    cand = {}
+    for i, j in tree.query_pairs(2 * far):
+        if not (free[i] and free[j]) or owner[i] == owner[j] or segs[owner[i]][4] == segs[owner[j]][4]:
+            continue
+        a, b = out_dir[i], out_dir[j]
+        den = a[0] * b[1] - a[1] * b[0]
+        if abs(den) < 1e-6:
+            continue
+        w = E[j] - E[i]
+        ti = (w[0] * b[1] - w[1] * b[0]) / den                # corner = E[i] + ti a = E[j] + tj b
+        tj = (w[0] * a[1] - w[1] * a[0]) / den
+        if ti < -near or tj < -near:
+            continue                                          # the corner is well behind an end
+        # (an end may overshoot the corner a little; then the piece goes back to it)
+        X = E[i] + ti * a
+        ok = (abs(ti) <= near and abs(tj) <= near) or (
+            ti <= far and tj <= far and (ti <= near or under_print(E[i], X)) and (tj <= near or under_print(E[j], X)))
+        if ok:
+            cost = abs(ti) + abs(tj)
+            for k, other in ((i, j), (j, i)):
+                if k not in cand or cost < cand[k][0]:
+                    cand[k] = (cost, other, X)
+    new, joins = [], []
+    for k, (cost, other, X) in cand.items():
+        if k < other and other in cand and cand[other][1] == k:      # mutual best
+            joins.append((int(owner[k]), int(owner[other])))
+            for e in (k, other):
+                if math.hypot(*(X - E[e])) > 1:
+                    joins.append((int(owner[e]), n + len(new)))
+                    new.append((E[e][0], E[e][1], X[0], X[1], segs[owner[e]][4]))
+    return new, joins
 
 
 def bridges(segs, px_mm, cell=256):
@@ -668,7 +733,7 @@ def node_rasters(region, px_mm, workers):
 
 
 # ---------------------------------------------------------------- connectivity
-def connect(segs, pad_lab, pads, vias, px_mm, reach_mm=END_REACH_MM, join_mm=JOIN_MM):
+def connect(segs, pad_lab, pads, vias, px_mm, reach_mm=END_REACH_MM, join_mm=JOIN_MM, extra=()):
     """Join tracks, pads and vias into groups, as a graph (union-find), and say what each
     track end meets. Returns (group per segment, per pad, per via, end kind per segment end).
 
@@ -700,6 +765,8 @@ def connect(segs, pad_lab, pads, vias, px_mm, reach_mm=END_REACH_MM, join_mm=JOI
             parent[x] = y
 
     kind = [['open', 'open'] for _ in range(ns)]
+    for a, b in extra:                          # bends completed by corner_joins
+        union(a, b, 'corner')
     if ns:
         A = np.array([sg[:4] for sg in segs], np.float64)
         E = np.concatenate([A[:, :2], A[:, 2:]])                  # end k: segment k % ns
@@ -1025,6 +1092,10 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
         wa, wb = widths[i], widths[j]
         widths.append(wa if wa is not None else wb)
     log(f"traces joined across silkscreen: {n_silk}, across other gaps: {len(pairs) - n_silk}")
+    corners, corner_pairs = corner_joins(segs, bright, px_mm)
+    segs += corners
+    widths += [None] * len(corners)
+    log(f"bends completed: {len(corner_pairs) - len(corners)}")
     bad = set(through_vias(segs, vias, metal.shape, px_mm))
     vias = [v for k, v in enumerate(vias) if k not in bad]
     log(f"vias with a trace running through or past them dropped: {len(bad)}")
@@ -1054,6 +1125,8 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
                 keep.append(i)
         log(f"via rims taken for tracks dropped: {len(segs) - len(keep)}")
         segs, widths = [segs[i] for i in keep], [widths[i] for i in keep]
+        new_index = {old: k for k, old in enumerate(keep)}
+        corner_pairs = [(new_index[a], new_index[b]) for a, b in corner_pairs if a in new_index and b in new_index]
     # silkscreen strokes that pass the glossy test (dirt makes them uneven) are thin: an
     # opening wider than a stroke and narrower than the smallest pad takes them out
     o = int(PAD_MIN_MM * px_mm) | 1
@@ -1066,7 +1139,7 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
     pad_raster = big[pad_lab]
     pad_lab[~pad_raster] = 0
     log(f"pads: {len(pads)}, vias: {len(vias)}, {time.time() - t0:.0f} s")
-    seg_g, pad_g, via_g, kinds = connect(segs, pad_lab, pads, vias, px_mm)
+    seg_g, pad_g, via_g, kinds = connect(segs, pad_lab, pads, vias, px_mm, extra=corner_pairs)
     n = int(max([0] + list(seg_g) + list(pad_g) + list(via_g))) + 1
     return dict(region=region, segs=segs, widths=widths, pads=pads, vias=vias, n=n, seg_group=seg_g,
                 pad_group=pad_g, via_group=via_g, end_kind=kinds, pad_lab=pad_lab, px_mm=px_mm, t0=t0)
