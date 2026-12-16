@@ -693,6 +693,9 @@ SAMPLE_CARD_SEEDS = {
         ("U8", "DFN-10 3x3", 32.28, 53.97, 90, "pin 1 dimple on the package, bottom left"),
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
         ("RS2", "2512", 50.95, 98.6, 0, "current-sense resistor R005; body 47.6-54.3 mm"),
+        ("R724", "1206", 37.99, 16.5, 90, "code 000, a 0 ohm link; label below, left of R725"),
+        ("R725", "0805", 39.8, 16.45, 90, "empty footprint beside R724 (pads 1.85 mm apart: an 0805 land)"),
+        (None, "1206", 140.15, 11.45, 0, "code 000, a 0 ohm link"),
         ("U13", "PowerPAK 1212-8", 37.95, 68.4, 0, "four leads on the left; pin 1 not marked"),
         ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
@@ -716,6 +719,7 @@ SAMPLE_CARD_SEEDS = {
         (None, "SOT-23-6", 39.05, 88.75, 90, "marking 702E, upright, so pin 1 bottom left"),
         (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
         (None, "DFN-6 2x2 P0.65", 120.6, 15.1, 90, "marking N386, three pads seen on the right; pin 1 not read"),
+        ("R618", "1206", 38.15, 92.1, 0, "code 101; label left of it"),
     ],
 }
 
@@ -1442,10 +1446,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             parts.append(q)
     # 3. hand-placed parts, fitted to the solder
     for dsg, pkg, x, y, a, note in SAMPLE_CARD_SEEDS[side]:
-        fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg)[0]) if pkg in F.CHIP else None)
-        kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or "U"), "U")
+        fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg or "R")[0]) if pkg in F.CHIP else None)
+        kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or ("R" if pkg in F.CHIP else "U")), "U")
         if fid:
-            q, score = footprint_part(fid, x, y, a, half, px)
+            q, score = footprint_part(fid, x, y, a, half, px, reach_mm=0.25 if pkg in F.CHIP else 0.6)
             if pkg == "SOT-23":          # most of the card's SOT-23 lands are wide, a few narrow
                 q2, s2 = footprint_part("Package_TO_SOT_SMD:SOT-23", x, y, a, half, px)
                 if s2 is not None and score is not None and s2 > score:
@@ -1457,6 +1461,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             how = f"placed by hand (outline only, no library footprint); {note}"
         q.update(package=pkg, kind=kind, confidence=round(score, 3) if score is not None else None,
                  designator_hint=dsg, how=how)
+        if note.startswith("empty"):
+            q.update(populated=False, pin1=None)
+        elif pkg in F.CHIP:
+            q["pin1"] = None
         parts.append(q)
     for dsg, pkg, (bx, by, bw, bh), pins, pd, note in SAMPLE_CARD_MEASURED[side]:
         parts.append(dict(x_mm=bx, y_mm=by, w_mm=bw, h_mm=bh, angle_deg=0, package=pkg, kind=prefix_of(dsg),
