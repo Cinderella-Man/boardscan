@@ -22,7 +22,7 @@ green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_s
 | Round capacitors | The bright aluminium top (or a value the OCR read on it) as a seed, then the silkscreen ring around it: printed on the board, so it gives the footprint's centre, while the top of a 9 mm can is shifted up to 1.4 mm by parallax. The stripe on the top is the negative lead. | 10 of 10 |
 | One-of-a-kind ICs and connectors | Placed by eye on a gridded crop (package, rough centre, angle read from the pin-1 mark), then fitted to the solder: the footprint's pads are slid over the solder mask until most of their copper lands on solder | 21 front, 10 back |
 | Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder. The code runs along a SOT's long side, which gives its turn (the solder alone often picks a wrong one) | 21 |
-| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 1172 hand-labelled rectangles says part, empty footprint or nothing | front 228, back 511 fitted |
+| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 1472 hand-labelled rectangles says part, empty footprint or nothing | front 231, back 460 fitted |
 | PCIe edge | The library footprint fitted to the gold fingers found in the scan | 81 fingers, pitch 1.0025 mm |
 | BGA balls | Measured on the card's two empty GDDR5 footprints (bare balls): 17 rows x 10 columns, 0.8 mm; the footprint is generated from that ball map | fitted to 0.018 mm |
 
@@ -48,18 +48,28 @@ to the next, so a netlist made from one version still points at the right parts.
 
 ## Checked how
 
-Six crops (three per side, three of them crowded) counted by eye on the overlays, after the
-last training: 81 fitted chips, 70 found (recall 86 %), no false finds, 2 found at the wrong
-size (precision 97 %); 11 of 12 ICs and big parts right. An earlier model, trained without the
-crowded crops, found 84 % at 91 % precision: it took many empty footprints for fitted parts.
-What is still missed: black 0402 resistors side by side, chips squeezed between others, and a
-few big resistors with printed values (found by their code instead, sometimes at the wrong
-size).
+**Held-out crops.** Six 12 x 12 mm crops picked at random, three per side, none overlapping a
+region the classifier was trained on, every fitted chip marked by hand on a millimetre grid:
+30 fitted chips, 23 found (recall 77 %), 2 false finds (precision 92 %). Two of the six are
+full of empty footprints (nothing fitted): one false find there. The first version of the
+classifier, trained on fewer and easier regions, found 63 % at 83 % on the same crops. What
+is missed: black 0402 resistors next to each other, chips squeezed between others, and some
+tinned empty pads are still taken for parts.
 
-Counts on the sample card: front 287 fitted parts (228 0402 to 2512 chips) and 228 empty
-footprints; back 537 fitted (511 chips) and 139 empty. Of the labels the OCR read, 40 on the
-front and 68 on the back stay unpaired; most belong to empty transistor footprints (not
-listed, see below).
+**Placement.** A second session checked every placed footprint against the scan (how much of
+each pad lands on solder). That found chips measured a size too big (the solder at their ends
+makes them look longer): sizes now come from where the measurements cluster (an 0402 measures
+about 1.25 x 0.55 mm over its solder, an 0603 2.5 x 0.95, an 0805 2.5 x 1.4, a 1206 3.3 x 1.8),
+each chip takes its library footprint's pads, and a small refit along the part (never across
+it) moves it where its pads cover clearly more solder. Pin 1 of all 62 parts that have one
+landed on the right pad (median 0.007 mm).
+
+**Designators.** About 95 % of the OCR's labels read right on a hand-checked front sheet.
+Labels whose own footprint was found pair right; a label next to an empty transistor
+footprint (not listed, see below) stays unpaired rather than land on a neighbour.
+
+Counts on the sample card: front 290 fitted parts (231 0402 to 2512 chips) and 219 empty
+footprints; back 497 fitted (460 chips) and 211 empty.
 
 ![Back: rows of 1206 capacitors cut apart, a tantalum-free corner, the uP1962S, B3103 MOSFETs and
 the empty transistor footprints on the right (not listed: no marking, no body)](img/parts_back.jpg)
@@ -71,6 +81,12 @@ the empty transistor footprints on the right (not listed: no marking, no body)](
 - Pin 1 is read from a mark where there is one; where there isn't (several DFNs, SOT-23-5), the
   angle is the footprint's default and pin 1 may be wrong. Each such part says so in `how`.
 - A code-marked resistor is sometimes fitted as a smaller chip at one end of the real one.
+- J10 (the PCIe 6-pin power header) has its two rows of holes 4.3 mm apart; every Mini-Fit Jr
+  2x03 footprint in KiCad 9 has 5.5 mm. Its pads are given as measured, with no library
+  footprint.
+- Empty transistor footprints: finding them from their labels was tried (fit a SOT-23 to the
+  bare pads nearest the label, or look for three pads in the SOT-23 triangle) and dropped:
+  silkscreen digits and neighbours' pads passed as pads.
 - Two-terminal parts get R or C from their body colour (beige, brown, white: capacitor; black:
   resistor) unless a label says otherwise; inductors and diodes in chip packages come out as R
   or C.
@@ -95,14 +111,14 @@ Needs OpenCV, NumPy, SciPy, scikit-image, scikit-learn, RapidOCR (with onnxrunti
   `graphics-card-back-v3`), squared with `square.py`. Read once at half size (about 1.3 GB as an
   array per side, kept in `--work`).
 - OCR at three scales: about 4 minutes per side on 4 cores, kept in `--work`.
-- The classifier is trained from `tools/parts_labels.json` (1172 hand-labelled rectangles on both
+- The classifier is trained from `tools/parts_labels.json` (1472 hand-labelled rectangles on both
   sides of the sample card, with the side, the rectangle in side mm and the class) the first time
   it is needed: about 7 s, deterministic (fixed seed). Training crops the labelled regions out of
   both sides, so the first run needs the other side's half-size array too (`--other-half`; it is
   written by the other side's run, or by any run on that side). The trained model is a pickle
   kept in `--model-cache` (default `--work/parts_model.pkl`): it is made on your machine and
-  never committed. Cross-validated on the labels: fitted part precision 0.96, recall 0.88
-  (the labels are mostly from crowded crops, the hard cases).
+  never committed. Cross-validated on the labels: fitted part precision 0.98, recall 0.92;
+  on crops it never saw, 92 % and 77 % (see above).
 - After that a side takes about a minute (10 cores).
 - `ids_<side>.json` in `--work` keeps part ids stable between runs.
 
