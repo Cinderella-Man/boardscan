@@ -293,7 +293,7 @@ tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are 
   5 mm and keeps, per pixel, the one where the overlap agrees best; parts `--min-height` mm
   (0.8) and up count. On the sample card's back it found the screws, capacitors and pin stubs,
   and seam points 25 px or more apart went from 197 to 45 (the rest are on the bed and
-  stickers). On its front the flat board itself disagreed by up to about 20 px between
+  stickers; re-audited with the fixed `seam_audit.py` below, 10 are left). On its front the flat board itself disagreed by up to about 20 px between
   neighbouring photos and the whole board read as tall, so the front used the map.
 - With 50 % overlap a photo is sure to hold only parts up to about half its size. A bigger part
   with one flat top (a choke) is cut where the two photos agree, with the second one moved to

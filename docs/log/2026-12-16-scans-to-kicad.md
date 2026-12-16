@@ -63,15 +63,20 @@ look at first.
 **Each merged photo had its own scale.** `stack.py` lined every focus stack up with its first
 shot. With the per-photo stack plan the first shot sat 0 to 2.8 mm below the board depending on
 the photo, and each photo came out magnified differently: the front's photos spread over 1.95 %
-in scale. That made the front's seams worse than the back's and set a floor of about 0.05 mm
-on everything measured across photos. Lining each stack up with the shot focused on the board
-fixed the worst seams by 60–95 %. It is now `stack.py`'s default. Resizing the finished
-photos instead only half worked, because the stitcher then placed them less consistently.
-The whole front merged again this way (2 h 18 min on 28 threads) had 44 % less scale mismatch
-along its seams, but the stitcher again placed the photos less regularly: median 17.8 px off the
-stage's grid against 10.9, up to 74 px at the corners, where the photos show mostly bed. So the
-seams overall got no better, and the published front stays. The next step is a stitcher that
-takes the stage's grid as a prior.
+in scale. That made the front's seams worse than the back's and set a floor of about 0.05 mm on
+everything measured across photos. Lining each stack up with the shot focused on the board fixed
+the worst seams by 60–95 %. It is now `stack.py`'s default. Resizing the finished photos instead
+only half worked, because the stitcher then placed them less consistently. The whole front
+merged again this way (2 h 18 min on 28 threads) had two thirds less scale mismatch along its
+seams, but the photos sat further off the stage's grid (median 17.8 px against 10.9, up to 74
+px), and the seams overall got no better (points 25 px or more apart: 666 against 596). So the
+published front stays. The next morning a stitcher with the stage's grid as a prior
+(`grid_stitch.py`) placed the photos no closer to the grid: the board lies about 1 mm higher at
+one end, and with one reference height for every stack the photos come out about 0.7 % larger at
+that end. Lining each stack up with the shot nearest the board's height at that photo, from the
+height map, should keep both the even scale and the grid. (These seam numbers are re-audited:
+`seam_audit.py` had been measuring later points on photos it had already darkened; see the
+README.)
 
 **A shifted control must avoid the grid.** Counting vias that match across the two sides by
 chance (shift one side, count again), a shift of 0.7 mm gave far too many chance matches. The
