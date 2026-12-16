@@ -36,6 +36,8 @@ import cv2
 import numpy as np
 
 PX_PER_MM = 252.2
+SILK_MIN_LEN_MM = 1.0   # shortest straight silkscreen run taken for a line
+EXTRA_CAP_SOURCE = os.environ.get('EXTRA_CAP_SOURCE', '1') == '1'
 
 # ---------------------------------------------------------------- pixels
 
@@ -100,7 +102,7 @@ def metal_mask(rgb, px_mm, min_L=110, max_chroma=14, min_mm=0.16, L=None, chroma
     bright = ((L > min_L) & (chroma < max_chroma)).astype(np.uint8)
     bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     bright = fill_small_holes(bright, (0.25 * px_mm) ** 2)
-    lines = silkscreen_lines(silk_bright(L, chroma), px_mm)
+    lines = silkscreen_lines(silk_bright(L, chroma), px_mm, min_len_mm=SILK_MIN_LEN_MM)
     m = bright & ~lines
     # an end cap and its solder fillet can be split by a dark seam about 0.1 mm wide
     k = int(0.12 * px_mm) | 1
@@ -515,12 +517,22 @@ def box_candidates(L, chroma, px_mm, max_len_mm=8.0):
     one whole component (a capacitor: caps and beige body in one piece), and two components
     side by side (a capacitor whose dull caps split it). Rows (x0, y0, x1, y1, axis, source)
     in pixels; axis 0 = the part lies along x."""
-    lines = silkscreen_lines(silk_bright(L, chroma), px_mm)
+    lines = silkscreen_lines(silk_bright(L, chroma), px_mm, min_len_mm=SILK_MIN_LEN_MM)
     metal, _ = metal_mask(None, px_mm, L=L, chroma=chroma)
     out = []
     B, _ = blobs(metal, px_mm)
     for i, j, a in pair_candidates(B, lines, px_mm):
         out.append((min(B[i, 0], B[j, 0]), min(B[i, 1], B[j, 1]), max(B[i, 2], B[j, 2]), max(B[i, 3], B[j, 3]), a, 0))
+    # where a tight silkscreen frame touches the end caps, the solder blobs above swallow
+    # pieces of it: open the bright mask with a disk wider than a silkscreen line (0.24 mm),
+    # which leaves end caps and pads and nothing of the frame
+    if EXTRA_CAP_SOURCE:
+        bright = ((L > 110) & (chroma < 14)).astype(np.uint8)
+        r = int(0.24 * px_mm) | 1
+        thick = cv2.morphologyEx(bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
+        B3, _ = blobs(thick, px_mm, min_mm=0.25, max_mm=2.0)
+        for i, j, a in pair_candidates(B3, lines, px_mm, max_gap_mm=1.6):
+            out.append((min(B3[i, 0], B3[j, 0]), min(B3[i, 1], B3[j, 1]), max(B3[i, 2], B3[j, 2]), max(B3[i, 3], B3[j, 3]), a, 5))
     P = partish_mask(L, chroma, lines, px_mm)
     B2, _ = blobs(P, px_mm, min_mm=0.5, max_mm=max_len_mm)
     for b in B2:
@@ -543,6 +555,10 @@ def box_candidates(L, chroma, px_mm, max_len_mm=8.0):
                     else:
                         y0_ = b[1] + k * piece * px_mm
                         out.append((b[0], y0_, b[2], y0_ + piece * px_mm, 0, 4))
+    # end caps as whole components, a body apart (a dark brown body joins neither)
+    if EXTRA_CAP_SOURCE:
+        for i, j, a in pair_candidates(B2, lines, px_mm, max_gap_mm=2.5, min_gap_mm=0.3, max_blob_mm=2.0):
+            out.append((min(B2[i, 0], B2[j, 0]), min(B2[i, 1], B2[j, 1]), max(B2[i, 2], B2[j, 2]), max(B2[i, 3], B2[j, 3]), a, 6))
     adj = pair_candidates(B2, lines, px_mm, max_gap_mm=0.4, min_gap_mm=-0.15, max_area_ratio=15.0)
     nxt = {}
     for i, j, a in adj:
@@ -676,17 +692,32 @@ SAMPLE_CARD_SEEDS = {
         ("Q130", "SOT-363", 39.6, 11.6, 0, "silkscreen triangle at pin 1, top left"),
         ("U14", "DFN-10 3x3", 44.4, 15.1, 0, "leads left and right; pin 1 not marked"),
         ("U852", "SOIC-8-EP", 54.97, 14.58, 180, "marking reads bottom to top, so pin 1 is bottom right"),
-        ("L20", "inductor 7x7", 64.2, 14.25, 0, "two-terminal"),
+        ("L20", "inductor 7x7", 64.1, 14.3, 0, "body 60.7-67.4 x 11.0-17.5 mm, leads at both sides"),
+        ("C270", "0805", 69.45, 12.66, 90, "empty footprint, pads 1.77 mm apart"),
+        ("C1255", "0805", 63.37, 71.97, 0, "empty footprint beside L24"),
+        ("C1238", "0805", 63.37, 73.85, 0, "brown body between dull caps, 3.0 x 1.3 mm over its solder"),
+        ("C1254", "0805", 63.37, 75.75, 0, "empty footprint beside L24"),
+        ("R997", "0805", 63.82, 85.38, 0, "empty footprint"),
+        ("R996", "0805", 63.82, 87.38, 0, "empty footprint"),
+        ("Q526", "SOT-363", 68.65, 88.07, 90, "marking 1S, three leads above and three below at 0.65 mm; pin 1 not read"),
+        ("U1", "SOIC-8", 25.31, 30.83, 90, "empty footprint; pin-1 dot by the bottom-left pad"),
+        ("U4", "SOIC-8", 24.43, 52.3, 270, "empty footprint; pin-1 dot by the top-right pad"),
+        (None, "0805", 64.26, 89.17, 0, "empty footprint (R994 or R995)"),
+        (None, "0805", 64.26, 91.1, 0, "empty footprint (R994 or R995)"),
         ("U853", "TO-252-3", 24.35, 42.65, 270, "leads up, tab down"),
         ("U8", "DFN-10 3x3", 32.28, 53.97, 90, "pin 1 dimple on the package, bottom left"),
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
         ("RS2", "2512", 50.95, 98.6, 0, "current-sense resistor R005; body 47.6-54.3 mm"),
-        ("U13", "PowerPAK 1212-8", 37.95, 68.4, 0, "four leads on the left; pin 1 not marked"),
+        ("R724", "1206", 37.99, 16.5, 90, "code 000, a 0 ohm link; label below, left of R725"),
+        ("R725", "0805", 39.8, 16.45, 90, "empty footprint beside R724 (pads 1.85 mm apart: an 0805 land)"),
+        (None, "1206", 140.15, 11.45, 0, "code 000, a 0 ohm link"),
+        ("R543", "0805", 146.25, 17.43, 0, "empty footprint, label below"),
+        ("U13", "DFN-8 3x3 P0.5", 38.03, 68.4, 0, "body 3.0 x 3.1 mm, four pins each side at 0.5 mm; pin 1 not marked"),
         ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
         ("Q10", "SOT-23", 165.2, 47.3, 180, "one lead left, two right"),
         ("Q12", "SOT-23", 165.1, 82.55, 180, "one lead left, two right"),
-        ("Y1", "crystal 5032 4-pad", 86.0, 35.3, 90, "27.000 MHz, long side vertical"),
+        ("Y1", "crystal 5032 on a 7050 land", 86.0, 35.3, 90, "27.000 MHz 5.0 x 3.2 mm crystal on four pads 2.8 x 5.6 mm apart (a 7050 land)"),
         ("RS3", "2512", 152.8, 19.8, 0, "current-sense resistor R005"),
         ("J12", "JST PH 1x04 vertical", 148.2, 12.6, 180, "fan header; pin 1 under the silkscreen triangle, right"),
         (None, "inductor 5x5", 90.4, 16.8, 0, "marking 1R0; pads under the body"),
@@ -703,6 +734,13 @@ SAMPLE_CARD_SEEDS = {
         ("Q515", "SOT-23", 38.35, 85.7, 270, "two leads up, one down"),
         (None, "SOT-23-6", 39.05, 88.75, 90, "marking 702E, upright, so pin 1 bottom left"),
         (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
+        (None, "DFN-6 2x2 P0.65", 120.6, 15.1, 90, "marking N386, three pads seen on the right; pin 1 not read"),
+        ("R618", "1206", 38.15, 92.1, 0, "code 101; label left of it"),
+        ("Q568", "SOT-23", 144.16, 12.75, 90, "marking 1P, one lead up, two down"),
+        ("Q11", "SOT-23", 92.6, 98.5, 90, "no marking seen, one lead up, two down"),
+        ("C766", "0805", 109.35, 70.62, 90, "brown body, label above its frame"),
+        ("C776", "0805", 111.62, 70.62, 90, "brown body, label above its frame"),
+        (None, "1206", 103.15, 65.45, 90, "grey body between C773 and C783"),
     ],
 }
 
@@ -715,7 +753,10 @@ SAMPLE_CARD_MEASURED = {
                [("1", 174.34, 24.72), ("2", 170.04, 24.79), ("3", 165.79, 24.78),
                 ("4", 174.18, 20.40), ("5", 169.95, 20.42), ("6", 165.86, 20.49)], 2.8,
                "housing over the board edge, pins bent down into two rows of holes 4.2 mm "
-               "apart in x and 4.3 mm in y")],
+               "apart in x and 4.3 mm in y"),
+              ("C258", "2-pad land 8.7 x 2.8, empty", (73.35, 17.15, 8.7, 2.8),
+               [("1", 70.22, 17.15), ("2", 76.47, 17.15)], (2.45, 2.8),
+               "empty footprint: two 2.45 x 2.8 mm pads 6.25 mm apart, each with a hole")],
     "back": [],
 }
 
@@ -794,7 +835,7 @@ def chip_from_box(r, px_mm, populated=True):
     q, _ = footprint_part(fid, cx, cy, 0 if r["axis"] == 0 else 90)
     q.update(x_mm=round(cx, 3), y_mm=round(cy, 3), w_mm=round(x1 - x0, 3), h_mm=round(y1 - y0, 3),
              package=code, kind=kind, confidence=round(r["p"], 3), populated=populated,
-             measured_mm=[round(length, 3), round(width, 3)],
+             measured_mm=[round(length, 3), round(width, 3)], pin1=None,   # R and C have no pin 1
              how="two-terminal classifier" + ("" if populated else " (empty footprint)"))
     return q
 
@@ -822,6 +863,76 @@ def refine_chip(part, img, px_mm, reach_mm=0.4, gain=0.08):
     out = dict(part)
     out.update(x_mm=q["x_mm"], y_mm=q["y_mm"], pads=q["pads"], moved_mm=[round(q["x_mm"] - part["x_mm"], 3), round(q["y_mm"] - part["y_mm"], 3)])
     return out, best
+
+
+def empty_sot23(half, px_mm, parts, tile_px=2400, overlap_px=300):
+    """Empty SOT-23 footprints: three bare pads in the SOT-23 triangle (the two pins of one
+    side 1.9 mm apart, the lone pin 2.0 to 2.7 mm from them, on the sample card 2.4), the pads
+    alike, pad-sized, with nothing else bright between them, and not under a fitted part. The
+    pads come from the bright mask opened by a disk wider than a silkscreen line, so silkscreen
+    digits can't pass for pads. The lone pin gives the turn; pins 1 and 2 can't be told apart."""
+    from itertools import combinations
+    from scipy.spatial import cKDTree
+    import footprints as F
+    fid = F.PACKAGES["SOT-23"]
+    H, W = half.shape[:2]
+    found = []
+    for ty in range(0, H, tile_px - overlap_px):
+        for tx in range(0, W, tile_px - overlap_px):
+            rgb = np.ascontiguousarray(half[ty:ty + tile_px, tx:tx + tile_px])
+            L, chroma = lab_planes(rgb)
+            bright = ((L > 110) & (chroma < 14)).astype(np.uint8)
+            r = int(0.24 * px_mm) | 1
+            thick = cv2.morphologyEx(bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
+            B, _ = blobs(thick, px_mm, min_mm=0.4, max_mm=1.3)
+            if len(B) < 3:
+                continue
+            dims = np.stack([(B[:, 2] - B[:, 0]) / px_mm, (B[:, 3] - B[:, 1]) / px_mm], 1)
+            ok = np.nonzero((dims.min(1) >= 0.35) & (dims.max(1) <= 1.3) &
+                            (B[:, 4] > 0.6 * (B[:, 2] - B[:, 0]) * (B[:, 3] - B[:, 1])))[0]
+            if len(ok) < 3:
+                continue
+            cen = np.stack([B[:, 5], B[:, 6]], 1) / px_mm
+            kd = cKDTree(cen[ok])
+            seen = set()
+            for i in ok:
+                near = [ok[k] for k in kd.query_ball_point(cen[i], 3.0) if ok[k] != i]
+                for j, k in combinations(near, 2):
+                    tri = tuple(sorted((i, j, k)))
+                    if tri in seen:
+                        continue
+                    seen.add(tri)
+                    P = cen[list(tri)]
+                    d = {(0, 1): np.hypot(*(P[0] - P[1])), (0, 2): np.hypot(*(P[0] - P[2])), (1, 2): np.hypot(*(P[1] - P[2]))}
+                    (a_, b_), base = min(d.items(), key=lambda t: t[1])
+                    lone = ({0, 1, 2} - {a_, b_}).pop()
+                    sides = [d[tuple(sorted((a_, lone)))], d[tuple(sorted((b_, lone)))]]
+                    v = P[lone] - (P[a_] + P[b_]) / 2
+                    if abs(base - 1.95) > 0.2 or not (2.0 <= np.hypot(*v) <= 2.7) or abs(sides[0] - sides[1]) > 0.2:
+                        continue
+                    if min(abs(v[0]), abs(v[1])) > 0.25:            # along the board's axes only
+                        continue
+                    dd = dims[list(tri)]
+                    if dd.max() / dd.min() > 2.2:
+                        continue
+                    x0, y0 = P.min(0)
+                    x1, y1 = P.max(0)
+                    if any(n not in tri and x0 < cen[n][0] < x1 and y0 < cen[n][1] < y1 for n in range(len(B))):
+                        continue
+                    centre = ((P[a_] + P[b_]) / 2 + P[lone]) / 2 + [tx / px_mm, ty / px_mm]
+                    ang = int(round(math.degrees(math.atan2(-v[1], v[0])) / 90.0)) * 90 % 360
+                    found.append((float(centre[0]), float(centre[1]), ang))
+    out = []
+    for x, y, a in found:
+        if any(math.hypot(x - o["x_mm"], y - o["y_mm"]) < 1.0 for o in out):
+            continue
+        if any(inside(p, x, y, 0.2) for p in parts if p.get("populated", True)):
+            continue
+        q, _ = footprint_part(fid, x, y, a)
+        q.update(package="SOT-23", kind="Q", populated=False, pin1=None, confidence=0.8,
+                 how="empty footprint: three bare pads in the SOT-23 triangle; pins 1 and 2 not told apart")
+        out.append(q)
+    return out
 
 
 def inside(part, x, y, margin=0.0):
@@ -895,7 +1006,7 @@ def pair_designators(parts, labels, max_mm=2.2):
     # big parts carry their labels farther out
     cand = [(c - (0.3 if parts[j]["w_mm"] * parts[j]["h_mm"] > 20 else 0.0), i, j) for c, i, j in cand]
     cand.sort()
-    li, pj, pairs = set(), set(), []
+    li, pj, pairs, used_text = set(), set(), [], set()
     while True:
         avail = [t for t in cand if t[1] not in li and t[2] not in pj]
         if not avail:
@@ -910,6 +1021,9 @@ def pair_designators(parts, labels, max_mm=2.2):
         c, i, j = max(rivals, key=lambda t: (regret(t), -t[0]))
         li.add(i)
         pj.add(j)
+        if labels[i]["text"] in used_text:   # the same text read twice (a misread twin): the closer one has it
+            continue
+        used_text.add(labels[i]["text"])
         pairs.append((i, j))
     return pairs, [i for i in range(len(labels)) if i not in li]
 
@@ -1248,12 +1362,15 @@ def markings_from_readings(readings_by_scale, px_full):
 # ---------------------------------------------------------------- one side, start to end
 
 # labels that can't be read because they are half under their part (found by eye)
-SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)], "back": []}
+SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)],
+                           "back": [("Q534", 117.19, 12.68),       # between Q534 and Q535, printed above it
+                                    ("Q569", 147.36, 12.75),       # beside Q568, one digit apart
+                                    ("C737", 107.32, 69.6)]}       # printed above its frame
 
 # the card's empty GDDR5 footprints, the ball map fitted to their bare balls (0.018 mm RMS)
 SAMPLE_CARD_EMPTY_BGA = {"front": [("M2", 113.074, 20.304, 0), ("M1", 131.358, 20.298, 180)], "back": []}
 
-KIND_OF_PACKAGE = {"GPU BGA": "U", "inductor 5x5": "L", "crystal 5032 4-pad": "Y",
+KIND_OF_PACKAGE = {"GPU BGA": "U", "inductor 5x5": "L", "crystal 5032 4-pad": "Y", "crystal 5032 on a 7050 land": "Y",
                    "Mini-Fit Jr 2x03 horizontal": "J", "JST PH 1x04 vertical": "J"}
 
 
@@ -1355,10 +1472,17 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             parts.append(q)
     # 3. hand-placed parts, fitted to the solder
     for dsg, pkg, x, y, a, note in SAMPLE_CARD_SEEDS[side]:
-        fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg)[0]) if pkg in F.CHIP else None)
-        kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or "U"), "U")
+        fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg or "R")[0]) if pkg in F.CHIP else None)
+        kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or ("R" if pkg in F.CHIP else "U")), "U")
         if fid:
-            q, score = footprint_part(fid, x, y, a, half, px)
+            # chips and inductors are placed by eye to a tenth of a millimetre; a solder fit
+            # would drag them toward a neighbour's pads
+            q, score = footprint_part(fid, x, y, a, half, px,
+                                      reach_mm=0.0 if pkg in F.CHIP or pkg.startswith(("inductor", "crystal")) else 0.6)
+            if pkg == "SOT-23":          # most of the card's SOT-23 lands are wide, a few narrow
+                q2, s2 = footprint_part("Package_TO_SOT_SMD:SOT-23", x, y, a, half, px)
+                if s2 is not None and score is not None and s2 > score:
+                    q, score = q2, s2
             how = f"placed by hand, fitted to the solder ({score:.2f}); {note}"
         else:
             w, h = PACKAGE_SIZE[pkg]
@@ -1366,13 +1490,23 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             how = f"placed by hand (outline only, no library footprint); {note}"
         q.update(package=pkg, kind=kind, confidence=round(score, 3) if score is not None else None,
                  designator_hint=dsg, how=how)
+        if note.startswith("empty"):
+            q["populated"] = False
+        if pkg in F.CHIP:
+            q["pin1"] = None
         parts.append(q)
     for dsg, pkg, (bx, by, bw, bh), pins, pd, note in SAMPLE_CARD_MEASURED[side]:
+        empty = note.startswith("empty")
+        if isinstance(pd, tuple):                     # rectangular pads w x h
+            pads = [dict(x_mm=x, y_mm=y, w_mm=pd[0], h_mm=pd[1], shape="rect", number=n) for n, x, y in pins]
+            gen = f"{len(pins)} rectangular pads {pd[0]} x {pd[1]} mm as measured"
+        else:
+            pads = [dict(x_mm=x, y_mm=y, w_mm=pd, h_mm=pd, shape="circle", number=n) for n, x, y in pins]
+            gen = f"{len(pins)} round THT pads {pd} mm at the measured holes"
         parts.append(dict(x_mm=bx, y_mm=by, w_mm=bw, h_mm=bh, angle_deg=0, package=pkg, kind=prefix_of(dsg),
-                          footprint=None, footprint_generated=f"{len(pins)} round THT pads {pd} mm at the measured holes",
-                          pads=[dict(x_mm=x, y_mm=y, w_mm=pd, h_mm=pd, shape="circle", number=n) for n, x, y in pins],
-                          pin1=[pins[0][1], pins[0][2]], confidence=0.9, designator_hint=dsg,
-                          how=f"holes measured on the scan; {note}"))
+                          footprint=None, footprint_generated=gen, pads=pads, populated=not empty,
+                          pin1=None if empty else [pins[0][1], pins[0][2]], confidence=0.9, designator_hint=dsg,
+                          how=f"measured on the scan; {note}"))
     # 4. small packages by template (tantalums)
     for q in templated_parts(half, g8, px, side):
         if not any(inside(b, q["x_mm"], q["y_mm"]) for b in parts):
@@ -1403,7 +1537,8 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         L_, W_ = q["measured_mm"]
         if W_ < 0.35 or L_ / W_ > 5.0:          # a strip of solder or silkscreen, not a chip
             continue
-        if any(inside(b, q["x_mm"], q["y_mm"], 0.3) for b in big):
+        # inside a big part (its body hides the board), or on a small one's pads
+        if any(inside(b, q["x_mm"], q["y_mm"], 0.3 if b["w_mm"] * b["h_mm"] > 20 else -0.05) for b in big):
             continue
         if q["populated"]:
             q, _ = refine_chip(q, half, px)
@@ -1413,6 +1548,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         chips.append(q)
     # 7. small parts by their marking
     parts += marked_parts(half, markings, px, parts + [c for c in chips if c["populated"]], codes=SAMPLE_CARD_SOT_CODES)
+    # 7b. empty SOT-23 footprints; an empty two-pad entry on two of their pads is dropped
+    sots = empty_sot23(half, px, parts + [c for c in chips if c["populated"]])
+    chips = [c for c in chips if c["populated"] or not any(inside(s, c["x_mm"], c["y_mm"], 0.1) for s in sots)]
+    parts += sots
     parts += chips
     # 8. through-hole joints are round solder, not chips
     H = [(hx, hy, hr) for hx, hy, hr in holes]
@@ -1462,8 +1601,17 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
     bodies = [p for p in parts if p.get("populated", True) and not p.get("how", "").startswith("two-terminal")
               and not p["package"].startswith(("CP radial", "PCIe"))]
     labels = [l for l in labels if not any(inside(p, l["x_mm"], l["y_mm"], -0.2) for p in bodies)]
+    def one_edit(a, b):
+        """a and b differ by at most one character (changed, added or dropped)."""
+        if abs(len(a) - len(b)) > 1:
+            return False
+        if len(a) == len(b):
+            return sum(x != y for x, y in zip(a, b)) <= 1
+        if len(a) > len(b):
+            a, b = b, a
+        return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
     free = [l for l in labels if not any(p["designator"] == l["text"] for p in parts)
-            and not any(prefix_of(l["text"]) == prefix_of(p["designator"]) and edge_distance(p, l["x_mm"], l["y_mm"]) < 2.5
+            and not any(one_edit(l["text"], p["designator"]) and edge_distance(p, l["x_mm"], l["y_mm"]) < 2.5
                         for p in hand)]
     todo = [p for p in parts if p["designator"] is None]
     pairs, unpaired = pair_designators(todo, free)
