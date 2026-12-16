@@ -6,6 +6,10 @@ with docs of their own: [registration.md](registration.md) (outline, holes and v
 back maps onto the front), [parts.md](parts.md) (parts, footprints and designators) and
 [copper.md](copper.md) (the copper seen on the two outer layers).
 
+![KiCad's 3D view of the board traced from the scans of the sample card's front: the outline,
+holes, every part as a library footprint with its designator, the copper and the PCIe edge
+(no 3D models of the parts)](img/kicad_front.jpg)
+
 ## What comes out
 
 **A KiCad board** (`board2kicad.py`) with:
@@ -118,3 +122,15 @@ A pin is `[designator, pad]`, or `["@<part id>", pad]` for a part whose label co
 The schematic of that section then reads as five phase rows (MOSFETs, choke, capacitor), with
 the inferred nets named as such. KiCad's own netlist of the schematic
 (`kicad-cli sch export netlist`) joins exactly the pins given.
+
+![The power stage's first schematic, from board2sch.py: each phase's MOSFETs, choke and
+output capacitor, with the inferred nets (+12V, GND, SW, VCORE, FBVDDQ) and the measured ones as
+labels](img/kicad_power_schematic.jpg)
+
+The back of the same board, seen from below:
+
+![KiCad's 3D view of the traced back](img/kicad_back.jpg)
+
+One thing to watch: KiCad's PCIe edge connector footprint brings board-edge lines of its own;
+`board2kicad.py` moves every footprint's Edge.Cuts lines to Dwgs.User, because the outline
+measured in the scan is the board's and the two together don't make a closed shape.

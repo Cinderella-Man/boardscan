@@ -486,6 +486,11 @@ def main():
             fp, cost = place(board, template, part, side, tb, generic)
             if not generic:
                 fp.SetFPIDAsString(part["footprint"])     # keep the library's name with it
+                # The scan's outline is the board's: a footprint's own board-edge lines (the PCIe
+                # edge connector has them) go to a drawing layer, or the outline won't close.
+                for item in list(fp.GraphicalItems()):
+                    if item.GetLayer() == pcbnew.Edge_Cuts:
+                        item.SetLayer(pcbnew.Dwgs_User)
             # a part whose label wasn't read is named by its kind and "_u" (unread), e.g. C_u12
             ref = part.get("designator") or f"{part.get('kind') or 'X'}_u{k + 1}{'' if side == 'front' else 'b'}"
             if part.get("id"):
