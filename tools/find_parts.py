@@ -694,6 +694,14 @@ SAMPLE_CARD_SEEDS = {
         ("U852", "SOIC-8-EP", 54.97, 14.58, 180, "marking reads bottom to top, so pin 1 is bottom right"),
         ("L20", "inductor 7x7", 64.1, 14.3, 0, "body 60.7-67.4 x 11.0-17.5 mm, leads at both sides"),
         ("C270", "0805", 69.45, 12.66, 90, "empty footprint, pads 1.77 mm apart"),
+        ("C1255", "0805", 63.37, 71.97, 0, "empty footprint beside L24"),
+        ("C1238", "0805", 63.37, 73.85, 0, "brown body between dull caps, 3.0 x 1.3 mm over its solder"),
+        ("C1254", "0805", 63.37, 75.75, 0, "empty footprint beside L24"),
+        ("R997", "0805", 63.82, 85.38, 0, "empty footprint"),
+        ("R996", "0805", 63.82, 87.38, 0, "empty footprint"),
+        ("Q526", "SOT-363", 68.65, 88.07, 90, "marking 1S, three leads above and three below at 0.65 mm; pin 1 not read"),
+        (None, "0805", 64.26, 89.17, 0, "empty footprint (R994 or R995)"),
+        (None, "0805", 64.26, 91.1, 0, "empty footprint (R994 or R995)"),
         ("U853", "TO-252-3", 24.35, 42.65, 270, "leads up, tab down"),
         ("U8", "DFN-10 3x3", 32.28, 53.97, 90, "pin 1 dimple on the package, bottom left"),
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
@@ -1519,7 +1527,8 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         L_, W_ = q["measured_mm"]
         if W_ < 0.35 or L_ / W_ > 5.0:          # a strip of solder or silkscreen, not a chip
             continue
-        if any(inside(b, q["x_mm"], q["y_mm"], 0.3) for b in big):
+        # inside a big part (its body hides the board), or on a small one's pads
+        if any(inside(b, q["x_mm"], q["y_mm"], 0.3 if b["w_mm"] * b["h_mm"] > 20 else -0.05) for b in big):
             continue
         if q["populated"]:
             q, _ = refine_chip(q, half, px)
