@@ -126,19 +126,27 @@ def generic_footprint(part, side, to_board):
     layers = ((pcbnew.F_Cu, pcbnew.F_Mask, pcbnew.F_Paste) if side == "front"
               else (pcbnew.B_Cu, pcbnew.B_Mask, pcbnew.B_Paste))
     turn = to_board.angle_deg()
+    # through-hole when a pad has a drill, or the part says its pads are THT
+    tht_part = "THT" in (part.get("footprint_generated") or "") or part.get("tht") is True
     for k, p in enumerate(part.get("pads") or [], 1):
         pad = pcbnew.PAD(fp)
-        pad.SetNumber(str(k))
-        pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        pad.SetNumber(str(p.get("number") or k))
+        tht = bool(p.get("drill_mm")) or tht_part
+        pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH if tht else pcbnew.PAD_ATTRIB_SMD)
         pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE if p.get("shape") == "circle" else pcbnew.PAD_SHAPE_RECTANGLE)
         pw, ph = max(p.get("w_mm") or 0.3, 0.05), max(p.get("h_mm") or 0.3, 0.05)
         if abs(round(turn / 90)) % 2 == 1:
             pw, ph = ph, pw
         pad.SetSize(pcbnew.VECTOR2I(int(pw * MM), int(ph * MM)))
-        lset = pcbnew.LSET()
-        for layer in layers:
-            lset.AddLayer(layer)
-        pad.SetLayerSet(lset)
+        if tht:
+            drill = float(p.get("drill_mm") or max(0.3, 0.5 * min(pw, ph)))
+            pad.SetDrillSize(pcbnew.VECTOR2I(int(drill * MM), int(drill * MM)))
+            pad.SetLayerSet(pad.PTHMask())
+        else:
+            lset = pcbnew.LSET()
+            for layer in layers:
+                lset.AddLayer(layer)
+            pad.SetLayerSet(lset)
         px, py = to_board(p["x_mm"], p["y_mm"])
         pad.SetPosition(pcbnew.VECTOR2I(int((px - cx) * MM), int((py - cy) * MM)))
         fp.Add(pad)
