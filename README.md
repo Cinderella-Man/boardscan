@@ -301,7 +301,11 @@ tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are 
 ```
 
 - `--map` takes the parts more than `--tall` mm (2.5) above the board from the height map of
-  step 5b. On the sample card's front, 165 of 169 such parts came whole from one photo.
+  step 5b. On the sample card's front, 165 of 169 such parts came whole from one photo. On a
+  board crowded with ~1 mm parts (memory, MOSFETs, SOT-23s) use `--tall 1.0`: on the sample
+  card's front it took 224 of 232 parts whole and cut the seam points 25 px or more apart from
+  596 to 474 (50 px or more: 43 to 30), and side by side it removed visible steps without
+  softening anything (see Notes).
 - `--overlaps` needs no map. For every two neighbouring photos it tries each height from 0 to
   5 mm and keeps, per pixel, the one where the overlap agrees best; parts `--min-height` mm
   (0.8) and up count. On the sample card's back it found the screws, capacitors and pin stubs,
@@ -496,7 +500,8 @@ up with a shot below the board, they had come out about 1 % larger than calibrat
 the whole front again this way cut the scale mismatch along its seams by two thirds (slope rms
 0.0037 to 0.0012, audited with the fixed `seam_audit.py`), but the seams overall got no better
 (points 25 px or more apart: 666 against 596; 50 px or more: 95 against 43), and the published
-front is still the first merge. The photos sat further off the stage's grid too (median 17.8 px
+front is still the first merge (recomposed with `heightseams.py --tall 1.0` as front v2, see
+below). The photos sat further off the stage's grid too (median 17.8 px
 against 10.9, up to 74 px), and that turned out to be the photos, not openflexure: placed with
 the grid as a prior (`grid_stitch.py`) they sit just as far off. The board lies about 1 mm
 higher at one end of the card (fitted to the height map), and with one reference height for
@@ -518,8 +523,8 @@ merge by that much and takes it out: seam slope rms 0.0021 without, 0.0015 with 
 openflexure's 804 and 89), while the bulk is better (median 4.1 px against 5.1, 10 px or more
 1769 against 2168). Again almost all of the far-apart points are parts about 1.2 mm tall (next
 paragraph), and at ten seam spots drawn at random the two stitches look the same. So the
-published front is still the first merge; v3 is the one with the right geometry (one scale, every
-photo where the stage put it).
+published front is still the first merge (as front v2, with `--tall 1.0`); v3 is the one with the
+right geometry (one scale, every photo where the stage put it).
 
 **Placing the photos with the stage's grid as a prior** (`grid_stitch.py`) fits the overlaps
 better than openflexure: predicting each pair of photos' measured offset from the solved
@@ -534,7 +539,20 @@ board exactly leaves those parts their full 30 px, where openflexure's placement
 px towards them (seam points 3 to 8 px apart the other way along that line: 1532 against 910),
 so it shows fewer of them. With `heightseams.py --tall 1.0` instead of 2.5, so that the seams go
 around ~1 mm parts too, the published front's points 25 px or more apart drop from 596 to 474
-(audited on the photo choice; big parts' moved photos not included).
+and those 50 px or more from 43 to 30. At eight of the published front's worst seam points
+drawn at random, three lost a visible step and the rest look the same or show a raised part
+whole from one viewpoint instead of two halves; the 42 mm GPU, too big for one photo, keeps
+plain seams. That is the published front v2 (boardscan-images, release graphics-card-front-v2).
+
+**Seams are sharpest where they are.** Moving each seam, within a few mm, to where the two
+photos agree best (dynamic programming over their difference) cut the front's far-apart seam
+points further, to 378 with a 3 mm band, but side by side the moved strips were visibly softer.
+The same spot seen farther from one photo's centre than from the other's has less fine detail:
+about 20 % less when 4 mm farther, about 40 % less at 8 to 12 mm (median over 13,000 blocks of
+overlapping photos). Cutting halfway between photo centres takes every spot from the photo that sees it
+most nearly head-on, which is also its sharpest view, so seams are better left there; with
+a band of 1 mm or less the routing gained nothing. It also gained nothing on front v3 or on the
+back, and isn't in the tools.
 
 **Every photo is bent the same way, a little.** Inside an overlap the offset between two photos
 isn't constant: it varies by 1.9 px rms on the back and 2.4 on the front, and one warp shared by
@@ -630,9 +648,10 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- Seams that go around every part taller than ~1 mm on the front (`heightseams.py --tall 1.0`),
-  checked by eye where the big parts' neighbours are moved: what is left of the far-apart seam
-  points on the front is those parts, under any placement, merge or warp tried so far.
+- What is left of the front's far-apart seam points (~470) is parts of about 1 mm cut where
+  they are too dense to keep whole one by one, and photos softer away from their centres limit
+  how far a seam can move round them. A finer height map (the map's blocks are 1 mm) could
+  separate them.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License
