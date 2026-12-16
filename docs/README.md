@@ -13,7 +13,7 @@ what you need and how to run a scan; these go deeper.
 
 - `registration.md`: registering the two sides of the board, holes and vias. *In progress (night of 2026-12-16).*
 - [parts.md](parts.md): finding the parts on each side, their KiCad footprints and printed designators (`find_parts.py`, `footprints.py`).
-- `copper.md`: outer copper traces. *In progress (night of 2026-12-16).*
+- [copper.md](copper.md): the copper seen on the two outer layers (traces, pads, vias) and how it joins into partial nets (`find_copper.py`).
 
 ## Research
 
