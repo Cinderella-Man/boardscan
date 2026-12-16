@@ -2,7 +2,8 @@
 """Find the copper on one outer layer of a scanned board and join it into partial nets.
 
   find_copper.py SCAN.jpg OUT_DIR --side front|back [--region X0,Y0,X1,Y1] [--tall MASK.npy]
-                 [--parts PARTS.json] [--outline SIDES.json] [--cache] [--dots] [--workers 8]
+                 [--parts PARTS.json] [--outline SIDES.json] [--cache] [--dots]
+                 [--confirmed MATCH.json] [--workers 8]
   find_copper.py match COPPER_FRONT.json COPPER_BACK.json SIDES.json OUT.json
   find_copper.py parts COPPER.json PARTS.json OUT.json [X0,Y0,X1,Y1 mm]
 
@@ -20,8 +21,9 @@ What it finds, and how (docs/copper.md has the numbers and the reasons):
   width. Lines that hug outlines, cross other lines, bridge two traces or sit on a via's rim are
   not copper.
 - Pads: bright blobs that are glossy (silkscreen is an even matt white), at least 0.15 mm wide.
-- Vias: round rims on the mask (gradient Hough transform), darker inside than around; --dots
-  adds plain dark dots.
+- Vias: round rims on the mask (gradient Hough transform), darker inside than around. --dots
+  also collects plain dark dots as candidates; they count as vias where the other side
+  confirms them (`match`, then --confirmed).
 - Groups: union-find over segments, pads and vias. Bends join two ends, T-joins are limited, a
   trace end reaches 0.2 mm into a pad or via, a trace that passes a via doesn't join it. A group
   ends where the copper goes under a part, under silkscreen at an angle, or into the board.
@@ -31,7 +33,8 @@ What it finds, and how (docs/copper.md has the numbers and the reasons):
   the same track group reaches.
 
 Outputs in OUT_DIR, named copper_<side>.*: the JSON (tracks, zones (empty: pours don't show),
-ends, pads, vias, pad_vias, groups) and an overlay picture with one colour per group.
+ends, pads, vias, pad_vias, groups, via_candidates) and an overlay picture with one colour per
+group.
 
 What it can't see: anything under parts, the inner layers, and copper pours.
 """
@@ -63,11 +66,13 @@ SILK_GAP_MM = 0.6                       # a trace may vanish under silkscreen fo
 TEE_MIN_MM = 0.5                        # shorter pieces don't make T-joins
 EDGE_TEES = 3                           # a line this many traces end on is an edge: dropped
 MAX_TEES = 2                            # a line this many trace ends land on takes no T-joins
+HOLE_MIN_MM = 0.25                      # find_holes.py gives the drill; the via's ring is wider
 CONFIRM_MM = 0.12                       # a dark dot is a via if the other side has one this close
 THROUGH_MM = 0.25                       # a back via this close to a front via (registered) is the same hole
 OUTLINE_MARGIN_MM = 0.3                 # tracks and vias this close to the board edge are dropped
 BODY_MAX_MM = 30.0                      # larger 'parts' (the card edge) aren't masked as bodies
 PAD_VIA_MM = 0.3                        # vias this close to a pad are listed with it (pad_vias)
+DISH_MM = 0.55                          # pieces tangent to a via within this are its dish's rim
 RIM_MM = 0.3                            # short lines centred this close to a via are its rim
 PASS_MIN_MM = 0.6                       # only lines this long can show that a via is false
 END_ZONE_MM = 0.3                       # a track joins pads and vias under this much of its ends
@@ -86,11 +91,6 @@ def load_half(path):
     if im is None:
         raise SystemExit(f"can't read {path}")
     return im
-
-
-def half_to_full(x, y):
-    """Half-size pixel centre to full-size pixel coordinates."""
-    return 2 * np.asarray(x, float) + 0.5, 2 * np.asarray(y, float) + 0.5
 
 
 # ---------------------------------------------------------------- surface classes
@@ -714,7 +714,6 @@ VIA_CLEAR_OF_PRINT = False              # reject vias with bright print within 1
 VIA_RIM_MAX = 120                       # a rim this light all round is a loop of silkscreen, not a via
 VIA_DISH = 1.0                          # mask around a via minus its inside, grey levels
 VIA_ROUND = 0.6                         # Hough "perfectness" of the via's rim (0-1)
-VIA_RING_SD = 7.0                       # the mask around a via is smooth
 VIA_CONTRAST = 1.0                      # rim minus inside, in local contrast units
 
 
@@ -1021,7 +1020,7 @@ def detect(region, px_mm, tall=None, parts=None, px_mm_full=PX_MM_FULL, workers=
 
 
 def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL, tall=None, parts=None,
-        cache=None, outline_mm=None, extra_vias_mm=None, log=print):
+        cache=None, outline_mm=None, extra_vias_mm=None, holes=None, log=print):
     """Everything for one side (or a region of it, in full-size pixels). Detection results
     are kept in `cache` (.npz) and reused when it exists, so grouping can be redone quickly."""
     global IMG
@@ -1068,6 +1067,19 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
                 vias.append((x, y, r, 'both sides'))
                 added += 1
         log(f"vias confirmed from the other side added: {added}")
+    if holes:                                   # find_holes.py's vias and plated pads, if given
+        added = 0
+        for h in holes:
+            if h.get('kind') not in ('via', 'th_pad'):
+                continue
+            x = int(round((h['x_mm'] * px_mm_full - 0.5) / 2 - region[0]))
+            y = int(round((h['y_mm'] * px_mm_full - 0.5) / 2 - region[1]))
+            r = max(h.get('d_mm') or 0, HOLE_MIN_MM) * px_mm_full / 4
+            if 0 <= x < metal.shape[1] and 0 <= y < metal.shape[0] and \
+                    not any(abs(x - v[0]) < r + v[2] and abs(y - v[1]) < r + v[2] for v in vias):
+                vias.append((x, y, r, 'hole'))
+                added += 1
+        log(f"vias from find_holes.py added: {added}")
     if outline_mm is not None:                  # nothing on or beyond the board's edge
         def to_mm(x, y):
             return (2 * (x + region[0]) + 0.5) / px_mm_full, (2 * (y + region[1]) + 0.5) / px_mm_full
@@ -1121,6 +1133,7 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
     widths += [None] * len(corners)
     log(f"bends completed: {len(corner_pairs) - len(corners)}")
     bad = set(through_vias(segs, vias, metal.shape, px_mm))
+    bad = {k for k in bad if vias[k][3] != 'hole'}   # find_holes.py's vias are trusted
     vias = [v for k, v in enumerate(vias) if k not in bad]
     log(f"vias with a trace running through or past them dropped: {len(bad)}")
     gray = IMG[region[1]:region[3], region[0]:region[2]].astype(np.float32).mean(axis=2)
@@ -1133,6 +1146,7 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
         if (win & disk).any():
             bad.add(k)
     del gray, bright
+    bad = {k for k in bad if vias[k][3] != 'hole'}
     vias = [v for k, v in enumerate(vias) if k not in bad]
     log(f"vias not darker inside dropped: {len(bad)}")
     if vias and segs:                           # the rim of a via is a short bright arc
@@ -1145,8 +1159,16 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
             d, k = vt.query((mx, my))
             # the dish around a big via can be 0.9 mm across while the hole is 0.2 mm
             near, short = max(1.6 * vr[k], RIM_MM * px_mm), max(3.2 * vr[k], 2 * RIM_MM * px_mm)
-            if not (d < near and math.hypot(sg[2] - sg[0], sg[3] - sg[1]) < short):
-                keep.append(i)
+            L = math.hypot(sg[2] - sg[0], sg[3] - sg[1])
+            if d < near and L < short:
+                continue
+            # the dish's own rim: a short piece running round the via, not towards it
+            if d < DISH_MM * px_mm and L < 2 * DISH_MM * px_mm and d > 0:
+                vx, vy = vias[k][0], vias[k][1]
+                cos = abs((sg[2] - sg[0]) * (mx - vx) + (sg[3] - sg[1]) * (my - vy)) / (L * d + 1e-9)
+                if cos < 0.5:
+                    continue
+            keep.append(i)
         log(f"via rims taken for tracks dropped: {len(segs) - len(keep)}")
         segs, widths = [segs[i] for i in keep], [widths[i] for i in keep]
         new_index = {old: k for k, old in enumerate(keep)}
@@ -1460,6 +1482,7 @@ def main():
     ap.add_argument('--outline', help="register_sides.py's JSON: drop tracks and vias on or beyond the board's edge")
     ap.add_argument('--dots', action='store_true', help='also find dark dots as via candidates (via_candidates)')
     ap.add_argument('--confirmed', help="match's JSON: add the dark dots the other side confirms as vias")
+    ap.add_argument('--holes', help="find_holes.py's JSON for this side: use its vias too")
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--tag', default='', help='suffix for the output names')
     ap.add_argument('--cache', action='store_true', help='keep (and reuse) the detections in OUT_DIR')
@@ -1473,7 +1496,8 @@ def main():
     res = run(a.scan, a.out_dir, a.side, region, a.workers, a.px_mm, tall, a.parts,
               cache=base + '_cache.npz' if a.cache else None,
               outline_mm=json.load(open(a.outline))['outline_mm'][a.side] if a.outline else None,
-              extra_vias_mm=json.load(open(a.confirmed))['confirmed'][a.side] if a.confirmed else None)
+              extra_vias_mm=json.load(open(a.confirmed))['confirmed'][a.side] if a.confirmed else None,
+              holes=json.load(open(a.holes))['holes'] if a.holes else None)
     rep = report(res, a.side, os.path.basename(a.scan), a.px_mm)
     with open(base + '.json', 'w') as f:
         json.dump(rep, f)

@@ -28,6 +28,10 @@ Options:
   that the other side confirms (see Vias).
 - `match` pairs the vias of the two sides through the registration (see Vias on both sides) and
   confirms dark-dot candidates.
+- `--holes` takes `find_holes.py`'s JSON for the side and adds its vias and plated pads.
+  `find_holes.py` finds vias better than this tool (a small CNN; on its check crops, precision
+  about 1.0 and recall 0.91-0.95), so use it when it is there. Its vias skip this tool's via
+  tests.
 - `parts` lists, for every pin of `find_parts.py`'s parts, the vias beside it and the other
   parts' pins that the same track group reaches.
 
@@ -97,7 +101,8 @@ run:
   the other edge of the same trace, see below.) A line that 3 or more others end on is the edge
   of something (the GPU substrate, a seam) that the traces run up to.
 - *Via rims.* A short line (under 0.6 mm or 3.2 via radii) centred within 0.3 mm of a via is the
-  via's own rim.
+  via's own rim. A line under 1.1 mm within 0.55 mm of a via that runs round it rather than
+  towards it is the rim of the dish that a large via sits in.
 - *Lonely pieces.* A group with no pad and no via and less than 1 mm of track in total is grain,
   a marking or a speck.
 
@@ -190,18 +195,17 @@ With `--tall`, `--outline` and `--parts` (session B's part bodies, empty footpri
 
 | | front (component side) | back |
 |---|---|---|
-| tracks | 6994 segments, 8.4 m | 6418 segments, 5.5 m |
+| tracks | 6701 segments, 8.3 m | 5270 segments, 5.1 m |
 | pads | 2853 | 2536 |
-| vias (of them confirmed dark dots) | 2056 (54) | 3655 (36) |
-| groups | 6329, largest 27 items | 7226, largest 41 items |
-| groups with 2 or more pads and vias | 239 | 276 |
-| track ends: at a pad / at a via / open | 298 / 134 / 3896 | 306 / 318 / 3284 |
+| vias (of them confirmed dark dots) | 2055 (51) | 3656 (38) |
+| groups | 6312, largest 25 items | 7051, largest 41 items |
+| groups with 2 or more pads and vias | 239 | 273 |
+| track ends: at a pad / at a via / open | 288 / 131 / 3835 | 287 / 303 / 2915 |
 | pads with vias within 0.3 mm | 544 | 424 |
-| width p10 / p50 / p90 | 0.024 / 0.048 / 0.131 mm | 0.024 / 0.040 / 0.071 mm |
+| width p10 / p50 / p90 | 0.024 / 0.048 / 0.132 mm | 0.024 / 0.040 / 0.071 mm |
 | unconfirmed dark-dot candidates | 2087 | 697 |
 
-Segments include the short pieces that complete bends (1289 bends on the front, 1732 on the
-back) and that bridge silkscreen.
+Segments include the short pieces that complete bends and that bridge silkscreen.
 
 Part bodies take about 5400 segments and 300 vias off the front: markings on the memory chips and
 MOSFETs, almost all of them in groups that were already dropped as lonely. The back's height map
@@ -265,8 +269,8 @@ Vias, in the same crops plus two via fields:
 | **total** | **68** | **42 (62 %)** | **4 (9 % of found)** |
 
 Small vias of 0.2 mm on the front, with only a faint rim, are the ones most often missed. In the
-back's via field the large vias sit in dishes 0.8 mm across, and the dishes' rims give four
-short curved false tracks.
+back's via field the large vias sit in dishes 0.8 mm across. Before the dish rule, the dishes'
+rims gave four short curved false tracks there.
 
 ### Long traces end to end
 
@@ -293,21 +297,28 @@ again and overstate chance.
 
 | match within | pairs | shifted controls: median (range) |
 |---|---|---|
-| 0.10 mm | 546 | 8 (1-28) |
-| 0.15 mm | 741 | 19 (6-138) |
-| 0.25 mm | 840 | 82 (40-244) |
+| 0.10 mm | 606 | 8 (2-29) |
+| 0.15 mm | 713 | 20 (6-142) |
+| 0.25 mm | 756 | 69 (35-236) |
 
-So about 750 vias are seen on both sides, and the pairs within 0.1 mm are almost all real
-(median distance 0.084 mm, 90 % within 0.16 mm). `match` pairs one to one within 0.25 mm: 822
-pairs, out of 2056 front and 3655 back vias.
+This leaves out the confirmed dark dots, which match by construction. So about 690 vias found
+here are seen on both sides, and the pairs within 0.1 mm are almost all real (median distance
+0.068 mm, 90 % within 0.13 mm, with the sides' registration as of this run). `match` pairs one
+to one within 0.25 mm, confirmed dots included: 825 pairs, out of 2055 front and 3656 back vias.
+
+With `--holes`, `find_holes.py` adds 454 vias on the front (2474 in all) and 886 on the back
+(4508). The rest of its vias are within a via's radius of one found here.
 
 ### Per part
 
 `parts` with session B's parts gives, per pin, the vias beside it and the other parts' pins
 reached by the same track group:
-- front: 515 parts, 2744 pins; 33 pins have a track to another part's pin, and 542 have vias
+- front: 515 parts, 2744 pins; 28 pins have a track to another part's pin, and 542 have vias
   within 0.3 mm;
-- back: 676 parts, 1439 pins; 18 and 200.
+- back: 676 parts, 1439 pins; 14 and 200.
+
+With `find_holes.py`'s vias as well (`--holes`), 572 front pins and 266 back pins have vias
+within 0.3 mm.
 
 In the power stage the MOSFETs' drain tabs have 1-3 vias within 0.3 mm (5-7 within 1 mm). Their
 other pins have almost none: the via rows sit 0.4-1.2 mm away, and only about half of those
