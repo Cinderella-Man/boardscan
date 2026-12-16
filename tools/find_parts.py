@@ -715,6 +715,7 @@ SAMPLE_CARD_SEEDS = {
         ("Q515", "SOT-23", 38.35, 85.7, 270, "two leads up, one down"),
         (None, "SOT-23-6", 39.05, 88.75, 90, "marking 702E, upright, so pin 1 bottom left"),
         (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
+        (None, "DFN-6 2x2 P0.65", 120.6, 15.1, 90, "marking N386, three pads seen on the right; pin 1 not read"),
     ],
 }
 
@@ -836,6 +837,76 @@ def refine_chip(part, img, px_mm, reach_mm=0.4, gain=0.08):
     return out, best
 
 
+def empty_sot23(half, px_mm, parts, tile_px=2400, overlap_px=300):
+    """Empty SOT-23 footprints: three bare pads in the SOT-23 triangle (the two pins of one
+    side 1.9 mm apart, the lone pin 2.0 to 2.7 mm from them, on the sample card 2.4), the pads
+    alike, pad-sized, with nothing else bright between them, and not under a fitted part. The
+    pads come from the bright mask opened by a disk wider than a silkscreen line, so silkscreen
+    digits can't pass for pads. The lone pin gives the turn; pins 1 and 2 can't be told apart."""
+    from itertools import combinations
+    from scipy.spatial import cKDTree
+    import footprints as F
+    fid = F.PACKAGES["SOT-23"]
+    H, W = half.shape[:2]
+    found = []
+    for ty in range(0, H, tile_px - overlap_px):
+        for tx in range(0, W, tile_px - overlap_px):
+            rgb = np.ascontiguousarray(half[ty:ty + tile_px, tx:tx + tile_px])
+            L, chroma = lab_planes(rgb)
+            bright = ((L > 110) & (chroma < 14)).astype(np.uint8)
+            r = int(0.24 * px_mm) | 1
+            thick = cv2.morphologyEx(bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
+            B, _ = blobs(thick, px_mm, min_mm=0.4, max_mm=1.3)
+            if len(B) < 3:
+                continue
+            dims = np.stack([(B[:, 2] - B[:, 0]) / px_mm, (B[:, 3] - B[:, 1]) / px_mm], 1)
+            ok = np.nonzero((dims.min(1) >= 0.35) & (dims.max(1) <= 1.3) &
+                            (B[:, 4] > 0.6 * (B[:, 2] - B[:, 0]) * (B[:, 3] - B[:, 1])))[0]
+            if len(ok) < 3:
+                continue
+            cen = np.stack([B[:, 5], B[:, 6]], 1) / px_mm
+            kd = cKDTree(cen[ok])
+            seen = set()
+            for i in ok:
+                near = [ok[k] for k in kd.query_ball_point(cen[i], 3.0) if ok[k] != i]
+                for j, k in combinations(near, 2):
+                    tri = tuple(sorted((i, j, k)))
+                    if tri in seen:
+                        continue
+                    seen.add(tri)
+                    P = cen[list(tri)]
+                    d = {(0, 1): np.hypot(*(P[0] - P[1])), (0, 2): np.hypot(*(P[0] - P[2])), (1, 2): np.hypot(*(P[1] - P[2]))}
+                    (a_, b_), base = min(d.items(), key=lambda t: t[1])
+                    lone = ({0, 1, 2} - {a_, b_}).pop()
+                    sides = [d[tuple(sorted((a_, lone)))], d[tuple(sorted((b_, lone)))]]
+                    v = P[lone] - (P[a_] + P[b_]) / 2
+                    if abs(base - 1.95) > 0.2 or not (2.0 <= np.hypot(*v) <= 2.7) or abs(sides[0] - sides[1]) > 0.2:
+                        continue
+                    if min(abs(v[0]), abs(v[1])) > 0.25:            # along the board's axes only
+                        continue
+                    dd = dims[list(tri)]
+                    if dd.max() / dd.min() > 2.2:
+                        continue
+                    x0, y0 = P.min(0)
+                    x1, y1 = P.max(0)
+                    if any(n not in tri and x0 < cen[n][0] < x1 and y0 < cen[n][1] < y1 for n in range(len(B))):
+                        continue
+                    centre = ((P[a_] + P[b_]) / 2 + P[lone]) / 2 + [tx / px_mm, ty / px_mm]
+                    ang = int(round(math.degrees(math.atan2(-v[1], v[0])) / 90.0)) * 90 % 360
+                    found.append((float(centre[0]), float(centre[1]), ang))
+    out = []
+    for x, y, a in found:
+        if any(math.hypot(x - o["x_mm"], y - o["y_mm"]) < 1.0 for o in out):
+            continue
+        if any(inside(p, x, y, 0.2) for p in parts if p.get("populated", True)):
+            continue
+        q, _ = footprint_part(fid, x, y, a)
+        q.update(package="SOT-23", kind="Q", populated=False, pin1=None, confidence=0.8,
+                 how="empty footprint: three bare pads in the SOT-23 triangle; pins 1 and 2 not told apart")
+        out.append(q)
+    return out
+
+
 def inside(part, x, y, margin=0.0):
     """(x, y) within the part's outline grown by `margin`; a round can's outline is a circle."""
     if part.get("package", "").startswith("CP radial"):
@@ -907,7 +978,7 @@ def pair_designators(parts, labels, max_mm=2.2):
     # big parts carry their labels farther out
     cand = [(c - (0.3 if parts[j]["w_mm"] * parts[j]["h_mm"] > 20 else 0.0), i, j) for c, i, j in cand]
     cand.sort()
-    li, pj, pairs = set(), set(), []
+    li, pj, pairs, used_text = set(), set(), [], set()
     while True:
         avail = [t for t in cand if t[1] not in li and t[2] not in pj]
         if not avail:
@@ -922,6 +993,9 @@ def pair_designators(parts, labels, max_mm=2.2):
         c, i, j = max(rivals, key=lambda t: (regret(t), -t[0]))
         li.add(i)
         pj.add(j)
+        if labels[i]["text"] in used_text:   # the same text read twice (a misread twin): the closer one has it
+            continue
+        used_text.add(labels[i]["text"])
         pairs.append((i, j))
     return pairs, [i for i in range(len(labels)) if i not in li]
 
@@ -1260,7 +1334,8 @@ def markings_from_readings(readings_by_scale, px_full):
 # ---------------------------------------------------------------- one side, start to end
 
 # labels that can't be read because they are half under their part (found by eye)
-SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)], "back": []}
+SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)],
+                           "back": [("Q534", 117.19, 12.68)]}      # between Q534 and Q535, printed above it
 
 # the card's empty GDDR5 footprints, the ball map fitted to their bare balls (0.018 mm RMS)
 SAMPLE_CARD_EMPTY_BGA = {"front": [("M2", 113.074, 20.304, 0), ("M1", 131.358, 20.298, 180)], "back": []}
@@ -1371,6 +1446,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or "U"), "U")
         if fid:
             q, score = footprint_part(fid, x, y, a, half, px)
+            if pkg == "SOT-23":          # most of the card's SOT-23 lands are wide, a few narrow
+                q2, s2 = footprint_part("Package_TO_SOT_SMD:SOT-23", x, y, a, half, px)
+                if s2 is not None and score is not None and s2 > score:
+                    q, score = q2, s2
             how = f"placed by hand, fitted to the solder ({score:.2f}); {note}"
         else:
             w, h = PACKAGE_SIZE[pkg]
@@ -1425,6 +1504,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         chips.append(q)
     # 7. small parts by their marking
     parts += marked_parts(half, markings, px, parts + [c for c in chips if c["populated"]], codes=SAMPLE_CARD_SOT_CODES)
+    # 7b. empty SOT-23 footprints; an empty two-pad entry on two of their pads is dropped
+    sots = empty_sot23(half, px, parts + [c for c in chips if c["populated"]])
+    chips = [c for c in chips if c["populated"] or not any(inside(s, c["x_mm"], c["y_mm"], 0.1) for s in sots)]
+    parts += sots
     parts += chips
     # 8. through-hole joints are round solder, not chips
     H = [(hx, hy, hr) for hx, hy, hr in holes]
