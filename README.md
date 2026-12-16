@@ -61,7 +61,7 @@ make && sudo make install
 otherwise.
 
 The finishing tools (`tone_flat.py`, `wb.py`, `clean.py`, `defringe.py`, `sharpen.py`,
-`heightseams.py`, `background.py`) and the measuring tools (`quality.py`, `lens_test.py`,
+`field_eq.py`, `heightseams.py`, `background.py`) and the measuring tools (`quality.py`, `lens_test.py`,
 `seam_audit.py`) also need:
 
 ```bash
@@ -289,6 +289,28 @@ tools/frame_warp.py apply scans/card-ofs scans/card-ofs-warped --warp scans/card
 tools/grid_stitch.py scans/card-ofs-warped scans/card-grid
 ```
 
+A lens is sharpest in the middle of its frame, so a stitched scan goes sharp and soft again in
+a grid. `field_eq.py` measures how much detail each place in the frame loses, from the scan's
+own overlaps (the same board seen at two places in two frames), and takes it out of every
+photo: a gain per frequency and orientation that grows towards the frame's edges, applied only
+where a frequency stands above the noise, so flat surfaces don't get grainier. Stitch as before
+and compose from the corrected photos with `heightseams.py --photos`:
+
+```bash
+tools/field_eq.py measure scans/card-ofs scans/card-field-measured.npz
+tools/field_eq.py fit scans/card-field-measured.npz --out scans/card-field.npz
+tools/field_eq.py apply scans/card-ofs scans/card-ofs-eq --fit scans/card-field.npz
+tools/heightseams.py scans/card-ofs scans/card-ofs/out/card-seams.jpg --map scans/card-map --photos scans/card-ofs-eq
+```
+
+On the sample card, detail at the corners of the part of each photo the stitch uses kept only
+about 0.6 of the centre's contrast at 0.2 cycles/px, and much less along the radius than around
+it (astigmatism). A fit from one side corrected the other as well as its own. In the stitched
+scan, detail 1,400-1,800 px from its photo's centre went from 0.77 to 1.00 of the centre's on the
+front and from 0.80 to 1.03 on the back, with grain on the flattest surfaces within 5 %. The
+loss is the lens's, so a fit can be reused for other scans with the same lens, aperture and
+magnification. About 7 s per photo per process, 0.6 GB each.
+
 openflexure takes each pixel from the nearest photo, and on a board with tall parts that cuts
 some of them (see Notes: neighbouring photos see a tall part up to 0.65 mm apart).
 `heightseams.py` keeps openflexure's positions and chooses each pixel's photo again: every tall
@@ -316,6 +338,10 @@ tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are 
   with one flat top (a choke) is cut where the two photos agree, with the second one moved to
   line the top up; one that isn't flat (a connector, its legs sloping to the board) keeps
   ordinary seams. `--plan` draws the choice, `--save` keeps it for `seam_audit.py --labels`.
+- `--photos DIR` takes the pixels from another folder with the same photos processed further
+  (`field_eq.py apply`), while every decision (the photo choice, a big part's shift) is still
+  made on the originals. Composed straight from sharpened photos, the cut through the sample
+  card's choke L6 moved and ran through its printed label.
 - `--blend MM` evens out brightness and colour across the seams. Two neighbouring photos can
   differ by a few grey levels at the same spot (shiny parts, the out-of-focus bed), and a hard
   seam shows that as a step. Each photo's low frequencies are blended over MM mm on each side of
@@ -554,7 +580,8 @@ drawn at random, three lost a visible step and the rest look the same or show a 
 whole from one viewpoint instead of two halves; the 42 mm GPU, too big for one photo, keeps
 plain seams. That is the published front v2 (boardscan-images, release graphics-card-front-v2).
 With `--blend 0.5` on top, it and back v3 became v4, both sides in one version (release
-graphics-card-v4).
+graphics-card-v4), and with every photo's off-axis softness taken out (`field_eq.py`), v5
+(release graphics-card-v5).
 
 **Seams are sharpest where they are.** Moving each seam, within a few mm, to where the two
 photos agree best (dynamic programming over their difference) cut the front's far-apart seam
@@ -661,9 +688,10 @@ R, G and B as separate pages.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
 - What is left of the front's far-apart seam points (~470) is parts of about 1 mm cut where
-  they are too dense to keep whole one by one, and photos softer away from their centres limit
-  how far a seam can move round them. A finer height map (the map's blocks are 1 mm) could
-  separate them.
+  they are too dense to keep whole one by one. Moving seams round them made the moved strips
+  softer, because photos were softer away from their centres; with `field_eq.py` they no longer
+  are, so seam routing is worth trying again. A finer height map (the map's blocks are 1 mm)
+  could separate them.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License
