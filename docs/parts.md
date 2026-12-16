@@ -8,13 +8,13 @@ fingers), x right, y down. The back is not mirrored here: a back-side scan is tr
 view of the back, and whoever builds the board mirrors the footprint when it goes on B.Cu.
 
 Made in one night on the sample card (an NVIDIA P106-090 mining card); numbers are from that
-card. **Headline:** front 316 fitted parts and 222 empty footprints, back 545 fitted and 239
-empty, every fitted part with a KiCad footprint (library, or generated for the GDDR5 memory and
-the power header; the GPU and the chokes are outlines). On six random crops never used in
-training, 87 % of the fitted chips are found and 90 % of what is found is right; all 62 parts
-with a pin-1 mark have pin 1 on the right pad; the OCR reads 90-95 % of the printed designators
-right, and 203 parts carry one. The GPU power stage (15 MOSFETs, 5 chokes, 10 cans, the uP9511S
-controller and the chips around them) was checked part by part.
+card. **Headline:** front 327 fitted parts and 237 empty footprints, back 564 fitted and 246
+empty; every fitted part has a KiCad footprint (from the library, or generated for the GDDR5
+memory and the power header; the GPU and the chokes are outlines). On six random crops never
+used in training, 90 % of the fitted chips are found and 90 % of what is found is right; all
+62 parts with a pin-1 mark have pin 1 on the right pad; the OCR reads 90-95 % of the printed
+designators right, and 219 parts carry one. The GPU power stage (15 MOSFETs, 5 chokes, 10
+cans, the uP9511S controller and the parts around them) was checked part by part by eye.
 
 ![Front, GPU power stage: MOSFETs, chokes, capacitors and the controller as footprints, chips in
 green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_stage.jpg)
@@ -26,10 +26,10 @@ green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_s
 | Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger); text inside a fitted part's outline is its marking. Designators read by eye on hand-placed parts win over the OCR. | front 121, back 154 labels; 95 % (front) and 90 % (back) read right, every label checked by eye |
 | Repeated big parts (power MOSFETs, chokes, GDDR5 memory, tantalums) | Template matching of one measured example at four rotations; the example's geometry (pads, pin 1) carried to every match | 15 PDFN-8 MOSFETs, 5 chokes, 6 GDDR5, 5 tantalums |
 | Round capacitors | The bright aluminium top (or a value the OCR read on it) as a seed, then the silkscreen ring around it: printed on the board, so it gives the footprint's centre, while the top of a 9 mm can is shifted up to 1.4 mm by parallax. The stripe on the top is the negative lead. | 10 of 10 |
-| One-of-a-kind ICs and connectors | Placed by eye on a gridded crop (package, rough centre, angle read from the pin-1 mark), then fitted to the solder: the footprint's pads are slid over the solder mask until most of their copper lands on solder | 21 front, 10 back |
+| One-of-a-kind ICs, connectors and missed parts | Placed by eye on a gridded crop (package, centre, angle read from the pin-1 mark); ICs are then fitted to the solder (pads slid over the solder mask until most of their copper lands on solder), chips, inductors and crystals keep the measured centre | 37 front, 12 back |
 | Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder. The code runs along a SOT's long side, which gives its turn (the solder alone often picks a wrong one) | 21 |
 | Empty SOT-23 footprints | Three bare pads in the SOT-23 triangle, found on the bright mask opened by a disk wider than a silkscreen line (so digits can't pass for pads), nothing else between them | 8 front, 27 back |
-| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs, from whole bright or coloured components (rows of identical chips cut apart) and from end caps alone (for chips in tight silkscreen frames); a gradient-boosting classifier trained on 1472 hand-labelled rectangles says part, empty footprint or nothing | front 257, back 517 fitted chips |
+| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs, from whole bright or coloured components (rows of identical chips cut apart) and from end caps alone (for chips in tight silkscreen frames or with dark bodies); a gradient-boosting classifier trained on 1472 hand-labelled rectangles says part, empty footprint or nothing | front 267, back 536 fitted chips |
 | PCIe edge | The library footprint fitted to the gold fingers found in the scan | 81 fingers, pitch 1.0025 mm |
 | BGA balls | Measured on the card's two empty GDDR5 footprints (bare balls): 17 rows x 10 columns, 0.8 mm; the footprint is generated from that ball map | fitted to 0.018 mm |
 
@@ -60,11 +60,11 @@ to the next, so a netlist made from one version still points at the right parts.
 
 **Held-out crops.** Six 12 x 12 mm crops picked at random, three per side, none overlapping a
 region the classifier was trained on, every fitted chip marked by hand on a millimetre grid:
-30 fitted chips, 26 found (recall 87 %), 3 false finds (precision 90 %). Two of the six are
+30 fitted chips, 27 found (recall 90 %), 3 false finds (precision 90 %). Two of the six are
 full of empty footprints (nothing fitted): one false find there. On the same crops the first
-classifier (fewer, easier labels) found 63 % at 83 %, and before the end-cap candidates 77 % at
-92 %: most misses had had no candidate rectangle at all, because a tight silkscreen frame
-merged with the end caps. Still missed: some black 0402 resistors side by side; still taken
+classifier (fewer, easier labels) found 63 % at 83 %, and before the two end-cap candidate
+sources 77 % at 92 %: most misses had had no candidate rectangle at all, because a tight
+silkscreen frame merged with the end caps, or a dark capacitor body joined neither cap. Still missed: some black 0402 resistors side by side; still taken
 for parts: some pairs of tinned empty pads. A further labelling round aimed at those made the
 held-out numbers worse (80 % at 83 %) and was dropped.
 
@@ -84,9 +84,17 @@ label's `designator_source` says how many scales read it. Labels pair with parts
 a label whose own footprint wasn't found stays unpaired rather than land on a neighbour, and a
 text read twice goes to the closer part only.
 
-Counts on the sample card: front 316 fitted parts (257 chips from 0402 to 2512) and 222 empty
-footprints, 91 named, 33 labels unpaired; back 545 fitted (517 chips) and 239 empty, 112 named,
-37 labels unpaired.
+Counts on the sample card: front 327 fitted parts (267 chips from 0402 to 2512) and 237 empty
+footprints, 103 named, 22 labels unpaired; back 564 fitted (536 chips) and 246 empty, 116
+named, 35 labels unpaired. Most unpaired labels belong to footprints at the board's edges or in
+clusters whose pads aren't seen (under the bracket, empty multi-pin footprints).
+
+**Power stage, part by part.** The front from x 12 to 92 mm was looked over tile by tile against
+the overlay. That found and fixed: U13 (a 3 x 3 mm DFN-8 at 0.5 mm, first taken for a PowerPAK),
+Y1 (a 5032 crystal on a 7050 land: the 7050 footprint is used), L20 (0.4 mm off, dragged by a
+solder fit: parts placed by eye now keep their measured centre), C1238 and Q526 (missed), the
+empty lands C258, C270, C1254, C1255, R996, R997, U1 and U4 (SO-8), and two labels on the wrong
+neighbour.
 
 ![Back, right edge: empty SOT-23 footprints (magenta, unpopulated) named from their labels, the
 B3103 MOSFETs, fitted chips in green, empty two-pad footprints in yellow](img/parts_back.jpg)
@@ -134,7 +142,7 @@ Needs OpenCV, NumPy, SciPy, scikit-image, scikit-learn, RapidOCR (with onnxrunti
   written by the other side's run, or by any run on that side). The trained model is a pickle
   kept in `--model-cache` (default `--work/parts_model.pkl`): it is made on your machine and
   never committed. Cross-validated on the labels: fitted part precision 0.98, recall 0.92;
-  on crops it never saw, 90 % and 87 % (see above).
+  on crops it never saw, 90 % and 90 % (see above).
 - After that a side takes about a minute (10 cores).
 - `ids_<side>.json` in `--work` keeps part ids stable between runs.
 
