@@ -40,6 +40,7 @@ class Tiles:
 
     def __init__(self, ofs_dir, rounding="round"):
         self.dir = ofs_dir
+        self.src = ofs_dir                  # where the composite takes its pixels from (--photos)
         cfg = open(os.path.join(ofs_dir, "out", "OFMTileConfiguration.txt")).read()
         pos = {m.group(1): (float(m.group(2)), float(m.group(3)))
                for m in re.finditer(r"^(image_\S+\.jpg); ; \(([-\d.e]+), ([-\d.e]+)\)", cfg, re.M)}
@@ -511,7 +512,7 @@ def tone_field(tiles, label, blend_mm, clamp=12.0, low_sigma=4.0, flat_clamp=48.
     own_low = np.zeros((hq, wq, 3), np.float32)
     for i, name in enumerate(tiles.names):
         x0, y0, x1, y1 = tiles.frame_q(i)
-        im = Image.open(os.path.join(tiles.dir, name))
+        im = Image.open(os.path.join(tiles.src, name))
         im.draft("RGB", (tiles.tw // Q, tiles.th // Q))
         sm = np.asarray(im.convert("RGB"), np.float32)
         h, w = min(y1 - y0, sm.shape[0], hq - y0), min(x1 - x0, sm.shape[1], wq - x0)
@@ -575,7 +576,7 @@ def paste_moved(canvas, tiles, moved, feather_mm=0.3):
         sx = cols - tiles.TL[b][0] + int(round(d[0]))
         okr, okc = (sy >= 0) & (sy < tiles.th), (sx >= 0) & (sx < tiles.tw)
         W[~(okr[:, None] & okc[None, :])] = 0
-        img = np.asarray(Image.open(os.path.join(tiles.dir, tiles.names[b])).convert("RGB"))
+        img = np.asarray(Image.open(os.path.join(tiles.src, tiles.names[b])).convert("RGB"))
         src = img[np.ix_(np.clip(sy, 0, tiles.th - 1), np.clip(sx, 0, tiles.tw - 1))]
         win = canvas[rows[0]: rows[-1] + 1, cols[0]: cols[-1] + 1]
         some = W > 0
@@ -600,7 +601,7 @@ def compose(tiles, label, t0):
         cols = (x0 + np.arange(tiles.tw)) // Q
         mine = label[np.ix_(rows, cols)] == i
         if mine.any():
-            img = np.asarray(Image.open(os.path.join(tiles.dir, name)).convert("RGB"))
+            img = np.asarray(Image.open(os.path.join(tiles.src, name)).convert("RGB"))
             win = canvas[y0: y0 + tiles.th, x0: x0 + tiles.tw]
             win[mine] = img[mine]
         if (i + 1) % 32 == 0:
@@ -625,6 +626,8 @@ def main():
     p.add_argument("--plan", help="write a picture of the photo choice (1/16 size)")
     p.add_argument("--save", help="write the photo choice and the tall mask (1/Q size) to this .npz")
     p.add_argument("--dry", action="store_true", help="decide only, don't compose")
+    p.add_argument("--photos", help="take the composite's pixels from this folder (same file names, same frames, "
+                   "e.g. photos sharpened afterwards); every decision is still made on OFS_DIR's photos")
     p.add_argument("--blend", type=float, default=0.0, metavar="MM",
                    help="blend brightness and colour (not detail) across every seam, MM mm each side (0: off)")
     p.add_argument("--big", choices=["auto", "plain", "moved"], default="auto",
@@ -634,6 +637,8 @@ def main():
     t0 = time.time()
 
     tiles = Tiles(args.ofs_dir, args.rounding)
+    if args.photos:
+        tiles.src = args.photos
     print(f"{len(tiles)} photos, canvas {tiles.W} x {tiles.H}, {tiles.px_mm:.1f} px/mm, "
           f"worst photo {tiles.fit_err:.0f} px off the machine grid")
     if not (args.map or args.overlaps):
