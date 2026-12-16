@@ -680,7 +680,7 @@ SAMPLE_CARD_SEEDS = {
         ("U853", "TO-252-3", 24.35, 42.65, 270, "leads up, tab down"),
         ("U8", "DFN-10 3x3", 32.28, 53.97, 90, "pin 1 dimple on the package, bottom left"),
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
-        ("RS2", "2512", 54.0, 99.2, 0, "current-sense resistor R005"),
+        ("RS2", "2512", 50.95, 98.6, 0, "current-sense resistor R005; body 47.6-54.3 mm"),
         ("U13", "PowerPAK 1212-8", 37.95, 68.4, 0, "four leads on the left; pin 1 not marked"),
         ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
@@ -688,7 +688,6 @@ SAMPLE_CARD_SEEDS = {
         ("Q12", "SOT-23", 165.1, 82.55, 180, "one lead left, two right"),
         ("Y1", "crystal 5032 4-pad", 86.0, 35.3, 90, "27.000 MHz, long side vertical"),
         ("RS3", "2512", 152.8, 19.8, 0, "current-sense resistor R005"),
-        ("J10", "Mini-Fit Jr 2x03 horizontal", 170.0, 21.85, 180, "PCIe 6-pin power; pin 1 the square pad, bottom right"),
         ("J12", "JST PH 1x04 vertical", 148.2, 12.6, 180, "fan header; pin 1 under the silkscreen triangle, right"),
         (None, "inductor 5x5", 90.4, 16.8, 0, "marking 1R0; pads under the body"),
         (None, "GPU BGA", 116.0, 56.9, 0, "NVIDIA GP106-090-A1; outline of the stiffener, balls not visible"),
@@ -705,6 +704,19 @@ SAMPLE_CARD_SEEDS = {
         (None, "SOT-23-6", 39.05, 88.75, 90, "marking 702E, upright, so pin 1 bottom left"),
         (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
     ],
+}
+
+# parts whose holes don't match any library footprint: pads measured on the scan (the holes'
+# copper rings on the front, the joints on the back mapped through the side registration).
+# J10 is a PCIe 6-pin (Mini-Fit Jr style) header, but its two rows are 4.3 mm apart, where
+# KiCad 9's Mini-Fit Jr footprints have 5.5 mm. Pin 1 is the square pad, bottom right.
+SAMPLE_CARD_MEASURED = {
+    "front": [("J10", "PCIe 6-pin power header 2x03", (170.5, 16.15, 13.8, 20.3),
+               [("1", 174.34, 24.72), ("2", 170.04, 24.79), ("3", 165.79, 24.78),
+                ("4", 174.18, 20.40), ("5", 169.95, 20.42), ("6", 165.86, 20.49)], 2.8,
+               "housing over the board edge, pins bent down into two rows of holes 4.2 mm "
+               "apart in x and 4.3 mm in y")],
+    "back": [],
 }
 
 # parts with no library footprint: outline only (mm)
@@ -768,36 +780,54 @@ def prefix_of(designator):
 
 
 def chip_from_box(r, px_mm, populated=True):
-    """A two-terminal find (two_terminal()) as a part: size code, kind (R or C, from the body's
-    colour: beige, brown or white is a ceramic capacitor, black a resistor), footprint, and
-    the two ends as its pads."""
+    """A two-terminal find (two_terminal()) as a part: size code from the measured box
+    (footprints.chip_code_measured), kind (R or C, from the body's colour: beige, brown or white
+    is a ceramic capacitor, black a resistor), and the library footprint's own pads placed at
+    the box's centre, along the part."""
     import footprints as F
     x0, y0, x1, y1 = [v / px_mm for v in r["box"]]
     length, width = (x1 - x0, y1 - y0) if r["axis"] == 0 else (y1 - y0, x1 - x0)
-    if populated:
-        code, err = F.chip_code(length, width)
-        kind = "C" if (r["body_chroma"] > 9 or r["body_L"] > 95) else "R"
-    else:
-        # an empty footprint: the box spans the two pads, which reach about 0.4 to 0.7 mm
-        # beyond a body's length
-        code, err = F.chip_code(length - 0.35, width - 0.1, with_solder=False)
-        kind = "R"
+    code = F.chip_code_measured(length, width)
+    kind = ("C" if (r["body_chroma"] > 9 or r["body_L"] > 95) else "R") if populated else "R"
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    pl = 0.3 * length
-    if r["axis"] == 0:
-        pads = [(x0 + pl / 2, cy, pl, width), (x1 - pl / 2, cy, pl, width)]
-    else:
-        pads = [(cx, y0 + pl / 2, width, pl), (cx, y1 - pl / 2, width, pl)]
-    return dict(x_mm=round(cx, 3), y_mm=round(cy, 3), w_mm=round(x1 - x0, 3), h_mm=round(y1 - y0, 3),
-                angle_deg=0 if r["axis"] == 0 else 90, package=code, kind=kind,
-                footprint=F.chip_footprint(code, kind), confidence=round(r["p"], 3),
-                pads=[dict(x_mm=round(a, 3), y_mm=round(b, 3), w_mm=round(c, 3), h_mm=round(d, 3), shape="rect")
-                      for a, b, c, d in pads],
-                populated=populated, size_fit=round(err, 3),
-                how="two-terminal classifier" + ("" if populated else " (empty footprint)"))
+    fid = F.chip_footprint(code, kind)
+    q, _ = footprint_part(fid, cx, cy, 0 if r["axis"] == 0 else 90)
+    q.update(x_mm=round(cx, 3), y_mm=round(cy, 3), w_mm=round(x1 - x0, 3), h_mm=round(y1 - y0, 3),
+             package=code, kind=kind, confidence=round(r["p"], 3), populated=populated,
+             measured_mm=[round(length, 3), round(width, 3)],
+             how="two-terminal classifier" + ("" if populated else " (empty footprint)"))
+    return q
+
+
+def refine_chip(part, img, px_mm, reach_mm=0.4, gain=0.08):
+    """Slide a two-terminal part's library pads over the solder within `reach_mm` and move it
+    there if that covers clearly more of its pads with solder (by `gain`): the measured box
+    can sit off along the part where a fillet is bigger at one end, or a neighbour's solder
+    touches it. Returns the part (moved or not) and the fit score where it ends."""
+    import footprints as F
+    fid = part.get("footprint")
+    if not fid or not part.get("pads"):
+        return part, None
+    lm = local_metal(img, part["x_mm"], part["y_mm"], px_mm, r_mm=3.0)
+    _, here = footprint_part(fid, part["x_mm"], part["y_mm"], part["angle_deg"], px_mm=px_mm, reach_mm=0.0, metal=lm)
+    q, best = footprint_part(fid, part["x_mm"], part["y_mm"], part["angle_deg"], px_mm=px_mm, reach_mm=reach_mm, metal=lm)
+    if here is None or best is None or best < here + gain:
+        return part, here
+    # a real offset runs along the part (one fillet bigger than the other); a move across it
+    # means the pads found a neighbour's solder
+    dx, dy = q["x_mm"] - part["x_mm"], q["y_mm"] - part["y_mm"]
+    across = abs(dy) if round(part["angle_deg"]) % 180 == 0 else abs(dx)
+    if across > 0.12:
+        return part, here
+    out = dict(part)
+    out.update(x_mm=q["x_mm"], y_mm=q["y_mm"], pads=q["pads"], moved_mm=[round(q["x_mm"] - part["x_mm"], 3), round(q["y_mm"] - part["y_mm"], 3)])
+    return out, best
 
 
 def inside(part, x, y, margin=0.0):
+    """(x, y) within the part's outline grown by `margin`; a round can's outline is a circle."""
+    if part.get("package", "").startswith("CP radial"):
+        return math.hypot(x - part["x_mm"], y - part["y_mm"]) <= part["w_mm"] / 2 + margin
     return abs(x - part["x_mm"]) <= part["w_mm"] / 2 + margin and abs(y - part["y_mm"]) <= part["h_mm"] / 2 + margin
 
 
@@ -1337,6 +1367,12 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         q.update(package=pkg, kind=kind, confidence=round(score, 3) if score is not None else None,
                  designator_hint=dsg, how=how)
         parts.append(q)
+    for dsg, pkg, (bx, by, bw, bh), pins, pd, note in SAMPLE_CARD_MEASURED[side]:
+        parts.append(dict(x_mm=bx, y_mm=by, w_mm=bw, h_mm=bh, angle_deg=0, package=pkg, kind=prefix_of(dsg),
+                          footprint=None, footprint_generated=f"{len(pins)} round THT pads {pd} mm at the measured holes",
+                          pads=[dict(x_mm=x, y_mm=y, w_mm=pd, h_mm=pd, shape="circle", number=n) for n, x, y in pins],
+                          pin1=[pins[0][1], pins[0][2]], confidence=0.9, designator_hint=dsg,
+                          how=f"holes measured on the scan; {note}"))
     # 4. small packages by template (tantalums)
     for q in templated_parts(half, g8, px, side):
         if not any(inside(b, q["x_mm"], q["y_mm"]) for b in parts):
@@ -1364,8 +1400,13 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
     chips = []
     for r in two_terminal(half_path, clf, px, workers=workers):
         q = chip_from_box(r, px, populated=(r["cls"] == "P"))
+        L_, W_ = q["measured_mm"]
+        if W_ < 0.35 or L_ / W_ > 5.0:          # a strip of solder or silkscreen, not a chip
+            continue
         if any(inside(b, q["x_mm"], q["y_mm"], 0.3) for b in big):
             continue
+        if q["populated"]:
+            q, _ = refine_chip(q, half, px)
         if any(tb[:, 0].min() - 0.1 < q["x_mm"] < tb[:, 0].max() + 0.1 and
                tb[:, 1].min() - 0.1 < q["y_mm"] < tb[:, 1].max() + 0.1 for tb in textboxes):
             continue
