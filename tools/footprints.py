@@ -104,6 +104,26 @@ def chip_code(length_mm, width_mm, with_solder=True):
     return best, err
 
 
+def chip_code_measured(length_mm, width_mm):
+    """The chip size of a part measured on the scan: its box over the end caps and the solder
+    at its ends, or over the two pads of an empty footprint. The solder makes a part look
+    longer than its body by a few tenths of a millimetre, more for bigger parts, so the
+    thresholds come from where the measurements cluster on the sample card (checked by eye on
+    a millimetre grid): about 1.25 x 0.55 mm is an 0402 (1.0 x 0.5), 2.5 x 0.95 an 0603
+    (1.6 x 0.8), 2.5 x 1.4 an 0805 (2.0 x 1.25), 3.3 x 1.8 a 1206 (3.2 x 1.6). Empty
+    footprints measure about the same as fitted parts of their size."""
+    L, W = length_mm, width_mm
+    if L < 1.9:
+        return "0402"
+    if L < 2.95:
+        return "0603" if W < 1.2 else "0805"
+    if W < 2.2:
+        return "1206"
+    if W < 2.9:
+        return "1210" if L < 4.0 else "2010"
+    return "2512"
+
+
 @lru_cache(maxsize=None)
 def pads(fp_id):
     """The copper pads of a library footprint: [(number, x, y, w, h, shape)] in mm, the
