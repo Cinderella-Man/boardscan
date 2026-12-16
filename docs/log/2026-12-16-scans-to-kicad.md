@@ -72,11 +72,14 @@ seams, but the photos sat further off the stage's grid (median 17.8 px against 1
 px), and the seams overall got no better (points 25 px or more apart: 666 against 596). So the
 published front stays. The next morning a stitcher with the stage's grid as a prior
 (`grid_stitch.py`) placed the photos no closer to the grid: the board lies about 1 mm higher at
-one end, and with one reference height for every stack the photos come out about 0.7 % larger at
-that end. Lining each stack up with the shot nearest the board's height at that photo, from the
-height map, should keep both the even scale and the grid. (These seam numbers are re-audited:
-`seam_audit.py` had been measuring later points on photos it had already darkened; see the
-README.)
+one end, and with one reference height for every stack the photos come out about 1 % larger
+where it is higher, nearer the lens. So `stack.py` now lines each stack up with the shot nearest
+the board's height at that photo, from the height map. Merged that way (front v3) the drift is
+gone and the photos sit 5.5 px (median) off the stage's grid, closer than any scan before, but
+the far-apart seam points still don't drop (714 against 596): almost all of them are parts about
+1.2 mm tall cut by a seam. So the published front stays; v3 is the one with one scale
+throughout. (These seam numbers are re-audited: `seam_audit.py` had been measuring later points
+on photos it had already darkened; see the README.)
 
 **A shifted control must avoid the grid.** Counting vias that match across the two sides by
 chance (shift one side, count again), a shift of 0.7 mm gave far too many chance matches. The
