@@ -500,7 +500,8 @@ up with a shot below the board, they had come out about 1 % larger than calibrat
 the whole front again this way cut the scale mismatch along its seams by two thirds (slope rms
 0.0037 to 0.0012, audited with the fixed `seam_audit.py`), but the seams overall got no better
 (points 25 px or more apart: 666 against 596; 50 px or more: 95 against 43), and the published
-front is still the first merge. The photos sat further off the stage's grid too (median 17.8 px
+front is still the first merge (recomposed with `heightseams.py --tall 1.0` as front v2, see
+below). The photos sat further off the stage's grid too (median 17.8 px
 against 10.9, up to 74 px), and that turned out to be the photos, not openflexure: placed with
 the grid as a prior (`grid_stitch.py`) they sit just as far off. The board lies about 1 mm
 higher at one end of the card (fitted to the height map), and with one reference height for
@@ -522,8 +523,8 @@ merge by that much and takes it out: seam slope rms 0.0021 without, 0.0015 with 
 openflexure's 804 and 89), while the bulk is better (median 4.1 px against 5.1, 10 px or more
 1769 against 2168). Again almost all of the far-apart points are parts about 1.2 mm tall (next
 paragraph), and at ten seam spots drawn at random the two stitches look the same. So the
-published front is still the first merge; v3 is the one with the right geometry (one scale, every
-photo where the stage put it).
+published front is still the first merge (as front v2, with `--tall 1.0`); v3 is the one with the
+right geometry (one scale, every photo where the stage put it).
 
 **Placing the photos with the stage's grid as a prior** (`grid_stitch.py`) fits the overlaps
 better than openflexure: predicting each pair of photos' measured offset from the solved
@@ -541,7 +542,7 @@ around ~1 mm parts too, the published front's points 25 px or more apart drop fr
 and those 50 px or more from 43 to 30. At eight of the published front's worst seam points
 drawn at random, three lost a visible step and the rest look the same or show a raised part
 whole from one viewpoint instead of two halves; the 42 mm GPU, too big for one photo, keeps
-plain seams.
+plain seams. That is the published front v2 (boardscan-images, release graphics-card-front-v2).
 
 **Seams are sharpest where they are.** Moving each seam, within a few mm, to where the two
 photos agree best (dynamic programming over their difference) cut the front's far-apart seam
