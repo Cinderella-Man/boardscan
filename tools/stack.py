@@ -2,14 +2,23 @@
 """Merge focus-stack shots (grid_shoot.py shoot --stack) into one sharp photo per tile.
 
   stack.py DIR [--jobs 6] [--only r07_c05,...] [--keep-tif] [--merger focus-stack|enfuse]
-               [--reference board|sharpest|first]
+               [--reference board|board-global|sharpest|first] [--board-scale K] [--dry]
 
 Two mergers. Both line the shots up with one reference shot, correcting the small change in
 magnification between Z heights, so the result has that shot's geometry. Which shot matters:
-- `board` (the default): the shot focused on the board itself. With a stack plan
-  (stackplan.py) that is the shot nearest the board's height; without one, the sharpest shot
-  (on most of the frame the board is what is in focus). Every tile then has the board's own
-  scale, the calibration's.
+- `board` (the default): the shot focused on the board itself, at that photo. With a stack
+  plan (stackplan.py) that is the shot nearest the board's height where the photo was taken,
+  from a smooth surface fitted to the height map (the plan's board_surface, or fitted from
+  the plan's map for older plans); without one, the sharpest shot (on most of the frame the
+  board is what is in focus). Every tile then has the board's own scale, the calibration's.
+  The shots are 0.4 mm apart, so the nearest one can sit 0.2 mm off the board, and the photo
+  comes out K smaller per mm above it: --board-scale K enlarges each merged photo about its
+  centre by 1 + K * (shot height - board height), so that all have the board's exact scale
+  (K = 0.0085 on the sample card, fitted from the overlaps: see the README's notes).
+- `board-global`: the shot nearest the plan's one board height (board_dz) in every tile. A
+  board that doesn't lie level then comes out larger where it is higher: the sample card's
+  front, 1 mm higher at one end, came out about 1 % larger there, and its photos no longer fit
+  together by shifts alone.
 - `first`: the lowest shot, as this tool did before. The merge then takes the scale of
   whatever height that shot was focused at, about 0.7 % larger per mm below the board. With a
   stack plan the first shot differs from tile to tile, so neighbouring tiles came out with
@@ -26,11 +35,13 @@ magnification between Z heights, so the result has that shot's geometry. Which s
 
 The result is DIR/rRR_cCC.jpg, the name a plain shoot would give, so mosaic.py picks it up.
 """
-import argparse, json, os, shutil, subprocess, tempfile, threading, time
+import argparse, json, os, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # The usual enfuse settings for focus stacks: ignore exposure and saturation, weight only local
 # contrast, and take each pixel from one shot (--hard-mask) instead of averaging (no halos).
@@ -52,12 +63,13 @@ def reference_shot(d, tile, how, board_dz):
     stack = tile["stack"]
     if how == "first" or len(stack) == 1:
         return 0
-    if how == "board" and board_dz is not None and all("dz" in s for s in stack):
+    if how in ("board", "board-global") and board_dz is not None and all("dz" in s for s in stack):
         return int(np.argmin([abs(s["dz"] - board_dz) for s in stack]))
     return int(np.argmax([sharpness(os.path.join(d, s["file"])) for s in stack]))
 
 
-def merge(d, tile, keep_tif, merger, reference, board_dz, threads):
+def merge(d, tile, keep_tif, merger, reference, board_dz, board_scale, threads):
+    """board_dz: the board's focus height at this tile (None: not known)."""
     out = os.path.join(d, tile["file"])
     shots = [os.path.join(d, s["file"]) for s in tile["stack"]]   # lowest Z first
     ref = reference_shot(d, tile, reference, board_dz)
@@ -81,10 +93,19 @@ def merge(d, tile, keep_tif, merger, reference, board_dz, threads):
                              if f.startswith("a_") and f.endswith(".tif"))
             subprocess.run(ENFUSE + [f"--output={fused}", *aligned],
                            check=True, capture_output=True, text=True)
-        Image.open(fused).convert("RGB").save(out, quality=95)
+        im = Image.open(fused).convert("RGB")
+        f = 1.0
+        if board_scale and board_dz is not None and "dz" in tile["stack"][ref]:
+            f = 1 + board_scale * (tile["stack"][ref]["dz"] - board_dz)
+            W, H = im.size                          # output (x, y) samples centre + (x - centre) / f
+            im = im.transform((W, H), Image.AFFINE, (1 / f, 0, W / 2 * (1 - 1 / f), 0, 1 / f, H / 2 * (1 - 1 / f)),
+                              resample=Image.BICUBIC)
+        im.save(out, quality=95)
         if keep_tif:
             shutil.copy(fused, out[:-4] + ".tif")
-        return (f"{tile['file']}: {len(shots)} shots merged on shot {ref + 1} in {time.time() - t0:.0f} s"
+        at = f" (dz {tile['stack'][ref]['dz']:g})" if "dz" in tile["stack"][ref] else ""
+        at += f", scaled {f:.4f}" if f != 1.0 else ""
+        return (f"{tile['file']}: {len(shots)} shots merged on shot {ref + 1}{at} in {time.time() - t0:.0f} s"
                 + (f" ({threads} threads)" if merger == "focus-stack" else ""))
     except subprocess.CalledProcessError as e:
         return f"{tile['file']}: FAILED ({e.cmd[0]}): {(e.stderr or '').strip()[-300:]}"
@@ -146,22 +167,43 @@ def main():
     p.add_argument("--keep-tif", action="store_true", help="also keep the fused TIFF")
     p.add_argument("--merger", choices=["focus-stack", "enfuse"],
                    default="focus-stack" if shutil.which("focus-stack") else "enfuse")
-    p.add_argument("--reference", choices=["board", "sharpest", "first"], default="board",
-                   help="the shot the others are lined up with (default: the one focused on the board)")
+    p.add_argument("--reference", choices=["board", "board-global", "sharpest", "first"], default="board",
+                   help="the shot the others are lined up with (default: the one focused on the board at that photo)")
+    p.add_argument("--board-scale", type=float, default=0.0, metavar="K",
+                   help="with --reference board: enlarge each merge by 1 + K * (shot dz - board dz), "
+                        "K per mm (0.0085 on the sample card; default 0: off)")
+    p.add_argument("--dry", action="store_true", help="print each tile's reference shot, merge nothing")
     args = p.parse_args()
 
     man = json.load(open(os.path.join(args.dir, "tiles.json")))
     tiles = [t for t in man["tiles"] if t.get("stack")]
-    board_dz = None
-    plan = man.get("stack_plan")
-    if plan and os.path.exists(plan):
-        board_dz = json.load(open(plan)).get("board_dz")
-    if args.reference == "board":
-        print("reference: " + (f"the shot nearest the board's height (dz {board_dz:.2f} mm, from the stack plan)"
-                               if board_dz is not None else "the sharpest shot (no stack plan)"), flush=True)
+    board = {}                                      # tile file -> the board's focus height there
+    plan_path = man.get("stack_plan")
+    plan = json.load(open(plan_path)) if plan_path and os.path.exists(plan_path) else {}
+    if args.reference == "board" and (plan.get("board_surface") or os.path.isdir(plan.get("map") or "")):
+        from stackplan import board_surface, board_at
+        surface = plan.get("board_surface") or board_surface(plan["map"], plan["board_dz"])
+        hs = board_at(surface, [t["x"] for t in tiles], [t["y"] for t in tiles])
+        board = {t["file"]: float(h) for t, h in zip(tiles, hs)}
+        print(f"reference: the shot nearest the board's height at each photo, {hs.min():.2f} to "
+              f"{hs.max():.2f} mm (surface {'from the plan' if plan.get('board_surface') else 'fitted to the map'})",
+              flush=True)
+    elif args.reference in ("board", "board-global") and plan.get("board_dz") is not None:
+        board = {t["file"]: plan["board_dz"] for t in tiles}
+        print(f"reference: the shot nearest the board's height, dz {plan['board_dz']:.2f} mm in every photo",
+              flush=True)
+    elif args.reference in ("board", "board-global"):
+        print("reference: the sharpest shot (no stack plan)", flush=True)
     if args.only:
         wanted = {n.strip().removesuffix(".jpg") for n in args.only.split(",")}
         tiles = [t for t in tiles if t["file"][:-4] in wanted]
+    if args.dry:
+        for t in tiles:
+            ref = reference_shot(args.dir, t, args.reference, board.get(t["file"]))
+            b = f"board {board[t['file']]:.2f}, " if t["file"] in board else ""
+            print(f"{t['file']}: {b}reference shot {ref + 1}/{len(t['stack'])}"
+                  + (f" (dz {t['stack'][ref]['dz']:g})" if "dz" in t["stack"][ref] else ""))
+        return
     per_shot = 0
     if args.merger == "focus-stack" and tiles:
         w, h = Image.open(os.path.join(args.dir, tiles[0]["stack"][0]["file"])).size
@@ -174,7 +216,8 @@ def main():
     t0 = time.time()
     with ThreadPoolExecutor(args.jobs) as pool:
         futures = [pool.submit(sched.run, len(t["stack"]), merge, args.dir, t, args.keep_tif,
-                               args.merger, args.reference, board_dz) for t in tiles]
+                               args.merger, args.reference, board.get(t["file"]), args.board_scale)
+                   for t in tiles]
         for n, f in enumerate(as_completed(futures), 1):
             print(f"[{n}/{len(tiles)}] {f.result()}", flush=True)
     print(f"done in {(time.time() - t0) / 60:.1f} min")

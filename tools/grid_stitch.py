@@ -48,8 +48,8 @@ README's notes: those are mostly ~1 mm parts, which no placement can make meet).
 
 Only translations: photos whose scales differ can't all meet exactly. On the sample card's
 front merged with one board height for every stack (stack.py --reference board), the board
-lies about 1 mm higher at one end and the photos come out ~0.7 % larger at one end than at the
-other; their offsets then disagree by ~5 px (median) however they are placed.
+lies about 1 mm higher at one end and the photos come out ~1 % larger there, nearer the lens;
+their offsets then disagree by ~5 px (median) however they are placed.
 """
 import argparse, json, math, os, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
