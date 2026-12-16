@@ -405,88 +405,6 @@ def review_sheet(scan, holes, path, cols=12, tile=160):
     cv2.imwrite(path, sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
 
 
-def main():
-    import argparse, json, time
-    from register_sides import smooth_card
-    from background import card_mask
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("scan", help="full-size squared scan (JPEG, or a tiled TIFF made from it)")
-    p.add_argument("out", help="holes JSON")
-    p.add_argument("--side", choices=("front", "back"), required=True)
-    p.add_argument("--small", help="a 1/8 copy of the scan, if there is one (saves 20 s)")
-    p.add_argument("--review", help="contact sheet of the big features (JPEG)")
-    p.add_argument("--no-vias", action="store_true", help="only the big round features")
-    p.add_argument("--min-p", type=float, default=0.5, help="via probability to keep (0.5)")
-    p.add_argument("--workers", type=int, default=8)
-    args = p.parse_args()
-    t0 = time.time()
-    scan = Scan(args.scan)
-    small = scan.reduced(8, args.small)
-    card = smooth_card(card_mask(small), 8)
-    big = measure_big(scan, small, card, 8)
-    big.sort(key=lambda d: ({"mounting": 0, "th_pad": 1, "unknown": 2, "via": 3}[d["class"]], d["cy"]))
-    holes = [to_json(d, args.side) for d in big]
-    print(f"{args.side}: {len(holes)} big round features in {time.time() - t0:.0f} s", flush=True)
-    if not args.no_vias:
-        ys, xs = np.nonzero(card)
-        box = (int(xs.min() * 8), int(ys.min() * 8), int(xs.max() * 8 + 8), int(ys.max() * 8 + 8))
-        V, n_cand = find_vias(scan.path_used, box, min_p=args.min_p, workers=args.workers)
-        inside = cv2.erode(card, np.ones((3, 3), np.uint8))
-        keep = inside[np.clip((V[:, 1] / 8).astype(int), 0, card.shape[0] - 1),
-                      np.clip((V[:, 0] / 8).astype(int), 0, card.shape[1] - 1)] > 0
-        for d in big:          # not the dark middle of a big hole, nor a pin's tip in a joint
-            r = d["r_out"] if (d["kind"] == "joint" or d["class"] == "via") else 0.5 * d["r_out"]
-            keep &= np.hypot(V[:, 0] - d["cx"], V[:, 1] - d["cy"]) > r
-        V = V[keep]
-        print(f"{args.side}: {n_cand} via candidates, {len(V)} vias (p >= {args.min_p}) "
-              f"in {time.time() - t0:.0f} s", flush=True)
-        for x, y, prob, r, rms in V:
-            holes.append({"side": args.side, "x_mm": round(x / PX_PER_MM, 4), "y_mm": round(y / PX_PER_MM, 4),
-                          "d_mm": round(2 * r / PX_PER_MM, 3) if np.isfinite(r) else None,
-                          "kind": "via", "measured": "hole" if np.isfinite(r) else "candidate",
-                          "outer_mm": None, "x_px": round(float(x), 1), "y_px": round(float(y), 1),
-                          "fit_rms_px": round(float(rms), 2) if np.isfinite(rms) else None,
-                          "found_as": "cnn", "score": round(float(prob), 3)})
-    from collections import Counter
-    counts = Counter(h["kind"] for h in holes)
-    print(f"{args.side}: {len(holes)} round features {dict(counts)} in {time.time() - t0:.0f} s")
-    with open(args.out, "w") as fh:
-        json.dump({"side": args.side, "image": os.path.basename(args.scan), "px_per_mm": PX_PER_MM,
-                   "counts": dict(counts), "holes": holes}, fh, indent=1)
-    if args.review:
-        review_sheet(scan, big, args.review)
-
-
-
-def refine_via(lab, x, y, r0=18.0):
-    """Centre and radius of a via's hole (dark disc) in an L*a*b* crop, by a circle fit to
-    where its darkness ends, going out along rays. (x, y) is a rough centre in the crop.
-    -> (cx, cy, r, rms, cover) or None."""
-    L = lab[..., 0]
-    h, w = L.shape
-    for it in range(2):
-        yy, xx = np.mgrid[0:h, 0:w]
-        rr = np.hypot(xx - x, yy - y)
-        inner = L[rr < 0.6 * r0]
-        ring = L[(rr > 1.2 * r0) & (rr < 1.8 * r0)]
-        if len(inner) < 10 or len(ring) < 10:
-            return None
-        lo, hi = np.median(inner), np.percentile(ring, 75)
-        if hi - lo < 2:
-            return None
-        sc = np.clip((L - hi) / (lo - hi), -1, 2)          # 1 in the hole, 0 on the rim
-        xs, ys = ray_edges(sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
-        xs, ys = ray_edges(1 - sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
-        if len(xs) < 40:
-            return None
-        cx, cy, r, rms, keep = fit_circle(xs, ys)
-        if not (0.4 * r0 < r < 2.2 * r0) or math.hypot(cx - x, cy - y) > 1.5 * r0:
-            return None
-        x, y, r0 = cx, cy, r
-    return x, y, r0, rms, keep.sum() / 120
-
-
 # ---------------------------------------------------------------- vias
 VIA_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "via_cnn.onnx")
 VIA_HALF = 24                    # patches are 48 x 48 at half size (0.38 mm)
@@ -612,6 +530,88 @@ def find_vias(path, box, min_p=0.5, workers=8, tile=4096, model=VIA_MODEL):
     # a candidate beside a via's hole can be pulled onto the same hole: keep one
     out = out[_nms(out[:, [0, 1, 2]], 0.08 * PX_PER_MM)]
     return out, len(pts)
+
+
+def main():
+    import argparse, json, time
+    from register_sides import smooth_card
+    from background import card_mask
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("scan", help="full-size squared scan (JPEG, or a tiled TIFF made from it)")
+    p.add_argument("out", help="holes JSON")
+    p.add_argument("--side", choices=("front", "back"), required=True)
+    p.add_argument("--small", help="a 1/8 copy of the scan, if there is one (saves 20 s)")
+    p.add_argument("--review", help="contact sheet of the big features (JPEG)")
+    p.add_argument("--no-vias", action="store_true", help="only the big round features")
+    p.add_argument("--min-p", type=float, default=0.5, help="via probability to keep (0.5)")
+    p.add_argument("--workers", type=int, default=8)
+    args = p.parse_args()
+    t0 = time.time()
+    scan = Scan(args.scan)
+    small = scan.reduced(8, args.small)
+    card = smooth_card(card_mask(small), 8)
+    big = measure_big(scan, small, card, 8)
+    big.sort(key=lambda d: ({"mounting": 0, "th_pad": 1, "unknown": 2, "via": 3}[d["class"]], d["cy"]))
+    holes = [to_json(d, args.side) for d in big]
+    print(f"{args.side}: {len(holes)} big round features in {time.time() - t0:.0f} s", flush=True)
+    if not args.no_vias:
+        ys, xs = np.nonzero(card)
+        box = (int(xs.min() * 8), int(ys.min() * 8), int(xs.max() * 8 + 8), int(ys.max() * 8 + 8))
+        V, n_cand = find_vias(scan.path_used, box, min_p=args.min_p, workers=args.workers)
+        inside = cv2.erode(card, np.ones((3, 3), np.uint8))
+        keep = inside[np.clip((V[:, 1] / 8).astype(int), 0, card.shape[0] - 1),
+                      np.clip((V[:, 0] / 8).astype(int), 0, card.shape[1] - 1)] > 0
+        for d in big:          # not the dark middle of a big hole, nor a pin's tip in a joint
+            r = d["r_out"] if (d["kind"] == "joint" or d["class"] == "via") else 0.5 * d["r_out"]
+            keep &= np.hypot(V[:, 0] - d["cx"], V[:, 1] - d["cy"]) > r
+        V = V[keep]
+        print(f"{args.side}: {n_cand} via candidates, {len(V)} vias (p >= {args.min_p}) "
+              f"in {time.time() - t0:.0f} s", flush=True)
+        for x, y, prob, r, rms in V:
+            holes.append({"side": args.side, "x_mm": round(x / PX_PER_MM, 4), "y_mm": round(y / PX_PER_MM, 4),
+                          "d_mm": round(2 * r / PX_PER_MM, 3) if np.isfinite(r) else None,
+                          "kind": "via", "measured": "hole" if np.isfinite(r) else "candidate",
+                          "outer_mm": None, "x_px": round(float(x), 1), "y_px": round(float(y), 1),
+                          "fit_rms_px": round(float(rms), 2) if np.isfinite(rms) else None,
+                          "found_as": "cnn", "score": round(float(prob), 3)})
+    from collections import Counter
+    counts = Counter(h["kind"] for h in holes)
+    print(f"{args.side}: {len(holes)} round features {dict(counts)} in {time.time() - t0:.0f} s")
+    with open(args.out, "w") as fh:
+        json.dump({"side": args.side, "image": os.path.basename(args.scan), "px_per_mm": PX_PER_MM,
+                   "counts": dict(counts), "holes": holes}, fh, indent=1)
+    if args.review:
+        review_sheet(scan, big, args.review)
+
+
+
+def refine_via(lab, x, y, r0=18.0):
+    """Centre and radius of a via's hole (dark disc) in an L*a*b* crop, by a circle fit to
+    where its darkness ends, going out along rays. (x, y) is a rough centre in the crop.
+    -> (cx, cy, r, rms, cover) or None."""
+    L = lab[..., 0]
+    h, w = L.shape
+    for it in range(2):
+        yy, xx = np.mgrid[0:h, 0:w]
+        rr = np.hypot(xx - x, yy - y)
+        inner = L[rr < 0.6 * r0]
+        ring = L[(rr > 1.2 * r0) & (rr < 1.8 * r0)]
+        if len(inner) < 10 or len(ring) < 10:
+            return None
+        lo, hi = np.median(inner), np.percentile(ring, 75)
+        if hi - lo < 2:
+            return None
+        sc = np.clip((L - hi) / (lo - hi), -1, 2)          # 1 in the hole, 0 on the rim
+        xs, ys = ray_edges(sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
+        xs, ys = ray_edges(1 - sc, x, y, 0.3 * r0, 2.0 * r0, outward_last=False, n_rays=120)
+        if len(xs) < 40:
+            return None
+        cx, cy, r, rms, keep = fit_circle(xs, ys)
+        if not (0.4 * r0 < r < 2.2 * r0) or math.hypot(cx - x, cy - y) > 1.5 * r0:
+            return None
+        x, y, r0 = cx, cy, r
+    return x, y, r0, rms, keep.sum() / 120
 
 
 if __name__ == "__main__":

@@ -660,6 +660,28 @@ def main():
         if j in seen_b:
             h["pair_dist_mm"] = round(float(np.hypot(*(qb[j] - pf[seen_b[j]]))), 4)
         holes.append(h)
+    # 5. an independent check: the PCIe fingers (not used in the fit). On both sides they sit
+    # 1.00 mm apart; their x positions after mapping should agree with the front's.
+    fingers = {}
+    try:
+        fx_f, yb_f, pitch_f = find_fingers(F["scan"], F["outline"]["points"])
+        fx_b, yb_b, pitch_b = find_fingers(B["scan"], B["outline"]["points"])
+        pfg = np.c_[fx_f, np.full(len(fx_f), yb_f)] / PX_PER_MM
+        qfg = to_board(np.c_[fx_b, np.full(len(fx_b), yb_b)] / PX_PER_MM)
+        qaf = apply(M, np.c_[fx_b, np.full(len(fx_b), yb_b)] / PX_PER_MM)
+        d = np.abs(pfg[:, 0][:, None] - qfg[:, 0][None])
+        jj = d.argmin(1)
+        ok = d[np.arange(len(jj)), jj] < 0.4
+        dx_l = pfg[ok, 0] - qfg[jj[ok], 0]
+        dx_a = pfg[ok, 0] - qaf[jj[ok], 0]
+        fingers = {"front": int(len(fx_f)), "back": int(len(fx_b)), "pairs": int(ok.sum()),
+                   "pitch_px_per_mm": {"front": round(pitch_f, 3), "back": round(pitch_b, 3)},
+                   "x_rms_mm_affine": round(float(np.sqrt(np.mean(dx_a ** 2))), 4),
+                   "x_rms_mm_local": round(float(np.sqrt(np.mean(dx_l ** 2))), 4),
+                   "x_mean_mm_local": round(float(np.mean(dx_l)), 4)}
+        print(f"  fingers (not used in the fit): {fingers}", flush=True)
+    except Exception as e:                                   # no fingers on this board
+        print(f"  fingers: not found ({e})")
     sxs, sys_, rots, shs = describe(MS2)
     ra_all = np.hypot(*res_all.T)
     out = {
@@ -672,6 +694,7 @@ def main():
             "scale_x": round(sx, 6), "scale_y": round(sy, 6), "turn_deg": round(rot, 5), "shear_deg": round(sh, 5),
             "similarity": {"matrix": np.round(MS2, 7).tolist(), "scale": round(sxs, 6), "turn_deg": round(rots, 5)},
             "stats": stats,
+            "fingers_check": fingers,
             "local_correction": dict(field.to_json(), note="add (dx, dy) read at the affine-mapped point "
                                      "(bilinear on the grid) to get board mm") if field is not None else None,
             "big_hole_pairs": [{"front": [round(float(pf[i, 0]), 4), round(float(pf[i, 1]), 4)],

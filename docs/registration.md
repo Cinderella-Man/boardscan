@@ -214,6 +214,12 @@ version). PyTorch is only needed for training.
    20 through-hole pads. Most of the front's other vias are hidden on the back by parts or
    labels, and the other way round.
 
+An independent check: the PCIe fingers were not used in any of the fits. On both sides they
+sit 1.00 mm apart, A side opposite B side. After mapping, the x positions of 76 finger pairs
+agree to 72 µm RMS with the affine alone and to 47 µm with the local correction. That
+matches the leave-one-out number. What's left is mostly a 41 µm offset, since few vias are
+paired that close to the bottom edge. (`fingers_check` in sides.json.)
+
 How many of the through vias are chance? As a control, the mapped back vias were shifted by
 fixed offsets and paired again with the same rule. Off-grid shifts (0.5 mm diagonally, 0.37 /
 −0.23 mm, 1.3 / 0.9 mm and a few mm) give 0 to 10 pairs instead of 1,210, so under 1 % come
