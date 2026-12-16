@@ -692,7 +692,8 @@ SAMPLE_CARD_SEEDS = {
         ("Q130", "SOT-363", 39.6, 11.6, 0, "silkscreen triangle at pin 1, top left"),
         ("U14", "DFN-10 3x3", 44.4, 15.1, 0, "leads left and right; pin 1 not marked"),
         ("U852", "SOIC-8-EP", 54.97, 14.58, 180, "marking reads bottom to top, so pin 1 is bottom right"),
-        ("L20", "inductor 7x7", 64.2, 14.25, 0, "two-terminal"),
+        ("L20", "inductor 7x7", 64.1, 14.3, 0, "body 60.7-67.4 x 11.0-17.5 mm, leads at both sides"),
+        ("C270", "0805", 69.45, 12.66, 90, "empty footprint, pads 1.77 mm apart"),
         ("U853", "TO-252-3", 24.35, 42.65, 270, "leads up, tab down"),
         ("U8", "DFN-10 3x3", 32.28, 53.97, 90, "pin 1 dimple on the package, bottom left"),
         ("Q41", "SOT-23", 37.0, 55.9, 90, "one lead up, two down"),
@@ -700,7 +701,7 @@ SAMPLE_CARD_SEEDS = {
         ("R724", "1206", 37.99, 16.5, 90, "code 000, a 0 ohm link; label below, left of R725"),
         ("R725", "0805", 39.8, 16.45, 90, "empty footprint beside R724 (pads 1.85 mm apart: an 0805 land)"),
         (None, "1206", 140.15, 11.45, 0, "code 000, a 0 ohm link"),
-        ("U13", "PowerPAK 1212-8", 37.95, 68.4, 0, "four leads on the left; pin 1 not marked"),
+        ("U13", "DFN-8 3x3 P0.5", 38.03, 68.4, 0, "body 3.0 x 3.1 mm, four pins each side at 0.5 mm; pin 1 not marked"),
         ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
         ("Q10", "SOT-23", 165.2, 47.3, 180, "one lead left, two right"),
@@ -736,7 +737,10 @@ SAMPLE_CARD_MEASURED = {
                [("1", 174.34, 24.72), ("2", 170.04, 24.79), ("3", 165.79, 24.78),
                 ("4", 174.18, 20.40), ("5", 169.95, 20.42), ("6", 165.86, 20.49)], 2.8,
                "housing over the board edge, pins bent down into two rows of holes 4.2 mm "
-               "apart in x and 4.3 mm in y")],
+               "apart in x and 4.3 mm in y"),
+              ("C258", "2-pad land 8.7 x 2.8, empty", (73.35, 17.15, 8.7, 2.8),
+               [("1", 70.22, 17.15), ("2", 76.47, 17.15)], (2.45, 2.8),
+               "empty footprint: two 2.45 x 2.8 mm pads 6.25 mm apart, each with a hole")],
     "back": [],
 }
 
@@ -1453,7 +1457,10 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg or "R")[0]) if pkg in F.CHIP else None)
         kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or ("R" if pkg in F.CHIP else "U")), "U")
         if fid:
-            q, score = footprint_part(fid, x, y, a, half, px, reach_mm=0.25 if pkg in F.CHIP else 0.6)
+            # chips and inductors are placed by eye to a tenth of a millimetre; a solder fit
+            # would drag them toward a neighbour's pads
+            q, score = footprint_part(fid, x, y, a, half, px,
+                                      reach_mm=0.0 if pkg in F.CHIP or pkg.startswith("inductor") else 0.6)
             if pkg == "SOT-23":          # most of the card's SOT-23 lands are wide, a few narrow
                 q2, s2 = footprint_part("Package_TO_SOT_SMD:SOT-23", x, y, a, half, px)
                 if s2 is not None and score is not None and s2 > score:
@@ -1471,11 +1478,17 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             q["pin1"] = None
         parts.append(q)
     for dsg, pkg, (bx, by, bw, bh), pins, pd, note in SAMPLE_CARD_MEASURED[side]:
+        empty = note.startswith("empty")
+        if isinstance(pd, tuple):                     # rectangular pads w x h
+            pads = [dict(x_mm=x, y_mm=y, w_mm=pd[0], h_mm=pd[1], shape="rect", number=n) for n, x, y in pins]
+            gen = f"{len(pins)} rectangular pads {pd[0]} x {pd[1]} mm as measured"
+        else:
+            pads = [dict(x_mm=x, y_mm=y, w_mm=pd, h_mm=pd, shape="circle", number=n) for n, x, y in pins]
+            gen = f"{len(pins)} round THT pads {pd} mm at the measured holes"
         parts.append(dict(x_mm=bx, y_mm=by, w_mm=bw, h_mm=bh, angle_deg=0, package=pkg, kind=prefix_of(dsg),
-                          footprint=None, footprint_generated=f"{len(pins)} round THT pads {pd} mm at the measured holes",
-                          pads=[dict(x_mm=x, y_mm=y, w_mm=pd, h_mm=pd, shape="circle", number=n) for n, x, y in pins],
-                          pin1=[pins[0][1], pins[0][2]], confidence=0.9, designator_hint=dsg,
-                          how=f"holes measured on the scan; {note}"))
+                          footprint=None, footprint_generated=gen, pads=pads, populated=not empty,
+                          pin1=None if empty else [pins[0][1], pins[0][2]], confidence=0.9, designator_hint=dsg,
+                          how=f"measured on the scan; {note}"))
     # 4. small packages by template (tantalums)
     for q in templated_parts(half, g8, px, side):
         if not any(inside(b, q["x_mm"], q["y_mm"]) for b in parts):
@@ -1569,8 +1582,17 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
     bodies = [p for p in parts if p.get("populated", True) and not p.get("how", "").startswith("two-terminal")
               and not p["package"].startswith(("CP radial", "PCIe"))]
     labels = [l for l in labels if not any(inside(p, l["x_mm"], l["y_mm"], -0.2) for p in bodies)]
+    def one_edit(a, b):
+        """a and b differ by at most one character (changed, added or dropped)."""
+        if abs(len(a) - len(b)) > 1:
+            return False
+        if len(a) == len(b):
+            return sum(x != y for x, y in zip(a, b)) <= 1
+        if len(a) > len(b):
+            a, b = b, a
+        return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
     free = [l for l in labels if not any(p["designator"] == l["text"] for p in parts)
-            and not any(prefix_of(l["text"]) == prefix_of(p["designator"]) and edge_distance(p, l["x_mm"], l["y_mm"]) < 2.5
+            and not any(one_edit(l["text"], p["designator"]) and edge_distance(p, l["x_mm"], l["y_mm"]) < 2.5
                         for p in hand)]
     todo = [p for p in parts if p["designator"] is None]
     pairs, unpaired = pair_designators(todo, free)
