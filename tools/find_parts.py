@@ -36,6 +36,8 @@ import cv2
 import numpy as np
 
 PX_PER_MM = 252.2
+SILK_MIN_LEN_MM = 1.0   # shortest straight silkscreen run taken for a line
+EXTRA_CAP_SOURCE = os.environ.get('EXTRA_CAP_SOURCE', '1') == '1'
 
 # ---------------------------------------------------------------- pixels
 
@@ -100,7 +102,7 @@ def metal_mask(rgb, px_mm, min_L=110, max_chroma=14, min_mm=0.16, L=None, chroma
     bright = ((L > min_L) & (chroma < max_chroma)).astype(np.uint8)
     bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     bright = fill_small_holes(bright, (0.25 * px_mm) ** 2)
-    lines = silkscreen_lines(silk_bright(L, chroma), px_mm)
+    lines = silkscreen_lines(silk_bright(L, chroma), px_mm, min_len_mm=SILK_MIN_LEN_MM)
     m = bright & ~lines
     # an end cap and its solder fillet can be split by a dark seam about 0.1 mm wide
     k = int(0.12 * px_mm) | 1
@@ -515,12 +517,22 @@ def box_candidates(L, chroma, px_mm, max_len_mm=8.0):
     one whole component (a capacitor: caps and beige body in one piece), and two components
     side by side (a capacitor whose dull caps split it). Rows (x0, y0, x1, y1, axis, source)
     in pixels; axis 0 = the part lies along x."""
-    lines = silkscreen_lines(silk_bright(L, chroma), px_mm)
+    lines = silkscreen_lines(silk_bright(L, chroma), px_mm, min_len_mm=SILK_MIN_LEN_MM)
     metal, _ = metal_mask(None, px_mm, L=L, chroma=chroma)
     out = []
     B, _ = blobs(metal, px_mm)
     for i, j, a in pair_candidates(B, lines, px_mm):
         out.append((min(B[i, 0], B[j, 0]), min(B[i, 1], B[j, 1]), max(B[i, 2], B[j, 2]), max(B[i, 3], B[j, 3]), a, 0))
+    # where a tight silkscreen frame touches the end caps, the solder blobs above swallow
+    # pieces of it: open the bright mask with a disk wider than a silkscreen line (0.24 mm),
+    # which leaves end caps and pads and nothing of the frame
+    if EXTRA_CAP_SOURCE:
+        bright = ((L > 110) & (chroma < 14)).astype(np.uint8)
+        r = int(0.24 * px_mm) | 1
+        thick = cv2.morphologyEx(bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
+        B3, _ = blobs(thick, px_mm, min_mm=0.25, max_mm=2.0)
+        for i, j, a in pair_candidates(B3, lines, px_mm, max_gap_mm=1.6):
+            out.append((min(B3[i, 0], B3[j, 0]), min(B3[i, 1], B3[j, 1]), max(B3[i, 2], B3[j, 2]), max(B3[i, 3], B3[j, 3]), a, 5))
     P = partish_mask(L, chroma, lines, px_mm)
     B2, _ = blobs(P, px_mm, min_mm=0.5, max_mm=max_len_mm)
     for b in B2:
