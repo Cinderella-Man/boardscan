@@ -553,6 +553,8 @@ and those 50 px or more from 43 to 30. At eight of the published front's worst s
 drawn at random, three lost a visible step and the rest look the same or show a raised part
 whole from one viewpoint instead of two halves; the 42 mm GPU, too big for one photo, keeps
 plain seams. That is the published front v2 (boardscan-images, release graphics-card-front-v2).
+With `--blend 0.5` on top, it and back v3 became v4, both sides in one version (release
+graphics-card-v4).
 
 **Seams are sharpest where they are.** Moving each seam, within a few mm, to where the two
 photos agree best (dynamic programming over their difference) cut the front's far-apart seam
