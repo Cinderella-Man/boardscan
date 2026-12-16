@@ -810,7 +810,26 @@ def edge_distance(part, x, y):
     return math.hypot(dx, dy)
 
 
-def pair_designators(parts, labels, max_mm=3.0):
+def label_distance(part, lb):
+    """From a part's outline to a label: to the label's box where it has one (a long label
+    beside a small part is far from it by its middle, near by its end), plus a quarter of the
+    distance to its middle, so that of two parts at the label's two ends the one by the middle
+    wins; without a box, to its middle."""
+    dm = edge_distance(part, lb["x_mm"], lb["y_mm"])
+    if not lb.get("box_mm"):
+        return dm
+    b = np.array(lb["box_mm"])
+    x0, y0 = b.min(0)
+    x1, y1 = b.max(0)
+    if part.get("package", "").startswith("CP radial"):         # a round can: from its circle
+        nx, ny = min(max(part["x_mm"], x0), x1), min(max(part["y_mm"], y0), y1)
+        return max(math.hypot(nx - part["x_mm"], ny - part["y_mm"]) - part["w_mm"] / 2, 0.0) + 0.25 * dm
+    dx = max(x0 - (part["x_mm"] + part["w_mm"] / 2), (part["x_mm"] - part["w_mm"] / 2) - x1, 0.0)
+    dy = max(y0 - (part["y_mm"] + part["h_mm"] / 2), (part["y_mm"] - part["h_mm"] / 2) - y1, 0.0)
+    return math.hypot(dx, dy) + 0.25 * dm
+
+
+def pair_designators(parts, labels, max_mm=2.2):
     """Give each printed label (dicts with text, x_mm, y_mm) to one part: among parts whose
     kind suits the label's prefix (C to capacitors, Q and MQ to transistors ...), by distance
     from the label's middle to the part's outline. Pairs are made closest first, so a label
@@ -830,7 +849,7 @@ def pair_designators(parts, labels, max_mm=3.0):
                 or (kind in semis and pk in semis and small_semi)
             if not ok:
                 continue
-            d = edge_distance(p, lb["x_mm"], lb["y_mm"])
+            d = label_distance(p, lb)
             # a matching kind (C on a capacitor) is worth half a millimetre; an empty
             # footprint is a poorer home for a label than a part
             # a diode or inductor label on a chip with a ceramic-coloured body is unlikely
@@ -854,7 +873,7 @@ def pair_designators(parts, labels, max_mm=3.0):
         c0, _, j0 = avail[0]
         # labels about as close to this part as the closest one: the one with nowhere else
         # to go takes it
-        rivals = [t for t in avail if t[2] == j0 and t[0] <= c0 + 0.25]
+        rivals = [t for t in avail if t[2] == j0 and t[0] <= c0 + 0.15]
         def regret(t):
             other = [u[0] for u in avail if u[1] == t[1] and u[2] != j0]
             return (min(other) - t[0]) if other else 1e9
@@ -905,7 +924,7 @@ MARKED_PACKAGES = ("SOT-23", "SOT-23-5", "SOT-23-6", "SOT-363")
 RESISTOR_CODE = r"^(\d{3}|\d{2}R\d|\d?R\d{1,3}|R\d{3})$"     # 101, 2R2, 1R0, R005
 
 
-def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_score=0.5, codes=None):
+def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_score=0.45, codes=None):
     """Small parts found by their marking: a code the OCR read is printed only on a fitted
     part. A resistor's value code (2R2, 101, R005) is tried as a chip resistor (0603 to 2512,
     lying either way); another code, if it is one of `codes` (a regex of the codes seen on the
@@ -919,8 +938,9 @@ def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_scor
         t = m["text"].strip()
         if set(t.upper()) <= set("0O.") and len(t) != 3 or len(t) > 8:
             continue
-        resistor = re.match(RESISTOR_CODE, t.upper().replace("O", "0")) is not None
-        if not resistor and not (codes and re.search(codes, t, re.I)):
+        transistor = bool(codes and re.search(codes, t, re.I))       # 138 is a SOT code here, not 13 ohm
+        resistor = not transistor and re.match(RESISTOR_CODE, t.upper().replace("O", "0")) is not None
+        if not resistor and not transistor:
             continue
         if any(inside(p, m["x_mm"], m["y_mm"], 0.3) for p in taken + out):
             continue
