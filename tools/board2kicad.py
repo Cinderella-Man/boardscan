@@ -326,24 +326,46 @@ def join_nets(board, tracks, vias, pads, links=(), tol=0.02):
         if a[0] == "t":
             _, _, x1, y1, x2, y2, w = tracks[a[1]]
             if b[0] == "p":
-                _, _, px0, py0, px1, py1, _, _ = pads[b[1]]
-                for x, y in ((x1, y1), (x2, y2)):
-                    if px0 - w / 2 - tol <= x <= px1 + w / 2 + tol and py0 - w / 2 - tol <= y <= py1 + w / 2 + tol:
-                        return True
-                return False
+                # the pad's real shape, not its bounding box: a round BGA ball's box reaches its
+                # neighbours' gaps, and chains whole ball fields together
+                pad = pads[b[1]][0]
+                reach = int((w / 2 + tol) * MM)
+                return any(pad.HitTest(vec(x, y), reach) for x, y in ((x1, y1), (x2, y2)))
             _, vx, vy, r = vias[b[1]]
             return point_segment(vx, vy, x1, y1, x2, y2) <= r + w / 2 + tol
-        # via and pad
+        # via and pad: only a via in the pad (a dog-bone via next to a ball joins it through its
+        # short trace, if that was seen)
         v, p = (a, b) if a[0] == "v" else (b, a)
         _, vx, vy, r = vias[v[1]]
-        _, _, px0, py0, px1, py1, _, _ = pads[p[1]]
-        return px0 - r <= vx <= px1 + r and py0 - r <= vy <= py1 + r
+        return pads[p[1]][0].HitTest(vec(vx, vy), 0)
 
+    # A track that runs from one pad of a part to another pad of the same part almost never is
+    # copper: it is the part's body edge, or a line seen under it. Such tracks join nothing.
+    def owner_of(pad):
+        fp = pad.GetParentFootprint()       # copies of one library footprint share a UUID: use ref + place
+        return (fp.GetReference(), fp.GetPosition().x, fp.GetPosition().y) if fp else None
+    owner = {k: owner_of(pads[k][0]) for k in range(len(pads))}
+    bridges = set()
+    for k, (it, layer, x1, y1, x2, y2, w) in enumerate(tracks):
+        ends = []
+        for x, y in ((x1, y1), (x2, y2)):
+            hit = set()
+            for kind, n in grid.get((layer, int(math.floor(x / cell)), int(math.floor(y / cell))), ()):
+                if kind == "p" and pads[n][0].HitTest(vec(x, y), int((w / 2 + tol) * MM)):
+                    hit.add((owner[n], pads[n][7]))
+            ends.append(hit)
+        if any(fa == fb and na != na2 and fa for fa, na in ends[0] for fb, na2 in ends[1]):
+            bridges.add(k)
     for (layer, i, j), items in grid.items():
         for n, a in enumerate(items):
+            if a[0] == "t" and a[1] in bridges:
+                continue
             for b in items[n + 1:]:
+                if b[0] == "t" and b[1] in bridges:
+                    continue
                 if a != b and uf.find(a) != uf.find(b) and touches(a, b, layer):
                     uf.union(a, b)
+    join_nets.bridges = len(bridges)
 
     groups = defaultdict(list)
     for kind, n in ([("t", k) for k in range(len(tracks))] + [("v", k) for k in range(len(vias))]
@@ -588,12 +610,28 @@ def main():
             links.append((item["name"], pins))
     nets, sizes, missing = join_nets(board, tracks, vias, pads, links)
     report["links"] = {"given": len(links), "pins_not_found": missing}
+    report["tracks_across_one_part_ignored"] = getattr(join_nets, "bridges", 0)
     with_pads = [s for s in sizes if s[0] >= 2]
     report["nets"] = {"total": len(nets), "joining_two_or_more_pads": len(with_pads),
                       "largest_pad_counts": sorted((s[0] for s in sizes), reverse=True)[:10]}
     report["pad_offset_mm"] = {"median": float(np.median(offsets)) if offsets else None,
                                "p90": float(np.percentile(offsets, 90)) if offsets else None}
     report["placed"] = placed
+    # Joins that are almost always wrong: a two-pad part shorted by its own net, a transistor
+    # whose gate shares a net with another of its pins. Look at these first.
+    suspicious = []
+    for fp in board.GetFootprints():
+        by_num = {}
+        for pad in fp.Pads():
+            if pad.GetNetname():
+                by_num.setdefault(pad.GetNumber(), pad.GetNetname())
+        ref = fp.GetReference()
+        nets_ = list(by_num.values())
+        if len(by_num) == 2 and len(set(nets_)) == 1 and not fp.IsDNP():
+            suspicious.append(f"{ref}: both pads on {nets_[0]}")
+        elif re.match(r"M?Q", ref) and "4" in by_num and list(by_num.values()).count(by_num["4"]) > 1:
+            suspicious.append(f"{ref}: gate (pad 4) on {by_num['4']} with another pin")
+    report["suspicious"] = suspicious
     report["part_counts"] = dict(report_counts)
     board.BuildConnectivity()
     pcbnew.SaveBoard(args.out, board)
