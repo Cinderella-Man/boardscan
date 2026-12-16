@@ -700,6 +700,8 @@ SAMPLE_CARD_SEEDS = {
         ("R997", "0805", 63.82, 85.38, 0, "empty footprint"),
         ("R996", "0805", 63.82, 87.38, 0, "empty footprint"),
         ("Q526", "SOT-363", 68.65, 88.07, 90, "marking 1S, three leads above and three below at 0.65 mm; pin 1 not read"),
+        ("U1", "SOIC-8", 25.31, 30.83, 90, "empty footprint; pin-1 dot by the bottom-left pad"),
+        ("U4", "SOIC-8", 24.43, 52.3, 270, "empty footprint; pin-1 dot by the top-right pad"),
         (None, "0805", 64.26, 89.17, 0, "empty footprint (R994 or R995)"),
         (None, "0805", 64.26, 91.1, 0, "empty footprint (R994 or R995)"),
         ("U853", "TO-252-3", 24.35, 42.65, 270, "leads up, tab down"),
@@ -1481,8 +1483,8 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
         q.update(package=pkg, kind=kind, confidence=round(score, 3) if score is not None else None,
                  designator_hint=dsg, how=how)
         if note.startswith("empty"):
-            q.update(populated=False, pin1=None)
-        elif pkg in F.CHIP:
+            q["populated"] = False
+        if pkg in F.CHIP:
             q["pin1"] = None
         parts.append(q)
     for dsg, pkg, (bx, by, bw, bh), pins, pd, note in SAMPLE_CARD_MEASURED[side]:
