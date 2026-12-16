@@ -806,7 +806,7 @@ def chip_from_box(r, px_mm, populated=True):
     q, _ = footprint_part(fid, cx, cy, 0 if r["axis"] == 0 else 90)
     q.update(x_mm=round(cx, 3), y_mm=round(cy, 3), w_mm=round(x1 - x0, 3), h_mm=round(y1 - y0, 3),
              package=code, kind=kind, confidence=round(r["p"], 3), populated=populated,
-             measured_mm=[round(length, 3), round(width, 3)],
+             measured_mm=[round(length, 3), round(width, 3)], pin1=None,   # R and C have no pin 1
              how="two-terminal classifier" + ("" if populated else " (empty footprint)"))
     return q
 
