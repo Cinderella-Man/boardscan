@@ -716,7 +716,7 @@ SAMPLE_CARD_SEEDS = {
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
         ("Q10", "SOT-23", 165.2, 47.3, 180, "one lead left, two right"),
         ("Q12", "SOT-23", 165.1, 82.55, 180, "one lead left, two right"),
-        ("Y1", "crystal 5032 4-pad", 86.0, 35.3, 90, "27.000 MHz, long side vertical"),
+        ("Y1", "crystal 5032 on a 7050 land", 86.0, 35.3, 90, "27.000 MHz 5.0 x 3.2 mm crystal on four pads 2.8 x 5.6 mm apart (a 7050 land)"),
         ("RS3", "2512", 152.8, 19.8, 0, "current-sense resistor R005"),
         ("J12", "JST PH 1x04 vertical", 148.2, 12.6, 180, "fan header; pin 1 under the silkscreen triangle, right"),
         (None, "inductor 5x5", 90.4, 16.8, 0, "marking 1R0; pads under the body"),
@@ -1362,7 +1362,7 @@ SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19
 # the card's empty GDDR5 footprints, the ball map fitted to their bare balls (0.018 mm RMS)
 SAMPLE_CARD_EMPTY_BGA = {"front": [("M2", 113.074, 20.304, 0), ("M1", 131.358, 20.298, 180)], "back": []}
 
-KIND_OF_PACKAGE = {"GPU BGA": "U", "inductor 5x5": "L", "crystal 5032 4-pad": "Y",
+KIND_OF_PACKAGE = {"GPU BGA": "U", "inductor 5x5": "L", "crystal 5032 4-pad": "Y", "crystal 5032 on a 7050 land": "Y",
                    "Mini-Fit Jr 2x03 horizontal": "J", "JST PH 1x04 vertical": "J"}
 
 
@@ -1470,7 +1470,7 @@ def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(
             # chips and inductors are placed by eye to a tenth of a millimetre; a solder fit
             # would drag them toward a neighbour's pads
             q, score = footprint_part(fid, x, y, a, half, px,
-                                      reach_mm=0.0 if pkg in F.CHIP or pkg.startswith("inductor") else 0.6)
+                                      reach_mm=0.0 if pkg in F.CHIP or pkg.startswith(("inductor", "crystal")) else 0.6)
             if pkg == "SOT-23":          # most of the card's SOT-23 lands are wide, a few narrow
                 q2, s2 = footprint_part("Package_TO_SOT_SMD:SOT-23", x, y, a, half, px)
                 if s2 is not None and score is not None and s2 > score:

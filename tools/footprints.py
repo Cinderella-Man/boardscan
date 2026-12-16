@@ -69,6 +69,7 @@ PACKAGES = {
     "Mini-Fit Jr 2x03 horizontal": "Connector_Molex:Molex_Mini-Fit_Jr_5569-06A1_2x03_P4.20mm_Horizontal",
     "JST PH 1x04 vertical": "Connector_JST:JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical",
     "crystal 5032 4-pad": "Crystal:Crystal_SMD_5032-4Pin_5.0x3.2mm",
+    "crystal 5032 on a 7050 land": "Crystal:Crystal_SMD_7050-4Pin_7.0x5.0mm",
     "inductor 5x5": None,
     "PowerPAK 1212-8": "Package_SO:Vishay_PowerPAK_1212-8_Single",
     "inductor 7x7": "Inductor_SMD:L_7.3x7.3_H3.5",
