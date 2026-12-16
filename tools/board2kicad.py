@@ -41,16 +41,35 @@ FP_DIR = os.environ.get("KICAD_FOOTPRINTS", "/usr/share/kicad/footprints")
 
 # ---------------------------------------------------------------- geometry
 class Affine:
-    """2 x 3 matrix [[a, b, c], [d, e, f]]: (x, y) -> (a x + b y + c, d x + e y + f)."""
+    """2 x 3 matrix [[a, b, c], [d, e, f]]: (x, y) -> (a x + b y + c, d x + e y + f), plus an
+    optional local correction on a grid of the result (register_sides.py's local_correction:
+    x0_mm, y0_mm, step_mm, dx_mm and dy_mm rows by y), read bilinearly and added."""
 
-    def __init__(self, m):
+    def __init__(self, m, correction=None):
         self.m = np.array(m, float).reshape(2, 3)
+        self.corr = None
+        if correction:
+            self.corr = (float(correction["x0_mm"]), float(correction["y0_mm"]), float(correction["step_mm"]),
+                         np.array(correction["dx_mm"], float), np.array(correction["dy_mm"], float))
 
     def __call__(self, x, y):
         a, b, c, d, e, f = self.m.ravel()
-        return a * x + b * y + c, d * x + e * y + f
+        u, v = a * x + b * y + c, d * x + e * y + f
+        if self.corr is not None:
+            x0, y0, st, DX, DY = self.corr
+            gx = min(max((u - x0) / st, 0), DX.shape[1] - 1.001)
+            gy = min(max((v - y0) / st, 0), DX.shape[0] - 1.001)
+            i, j = int(gy), int(gx)
+            fy, fx = gy - i, gx - j
+            def bil(G):
+                return (G[i, j] * (1 - fx) * (1 - fy) + G[i, j + 1] * fx * (1 - fy)
+                        + G[i + 1, j] * (1 - fx) * fy + G[i + 1, j + 1] * fx * fy)
+            u, v = u + bil(DX), v + bil(DY)
+        return u, v
 
     def inverse(self):
+        """The affine part's inverse (the local correction, a fraction of a millimetre, is left
+        out: it is only used to warp the reference image)."""
         A = np.vstack([self.m, [0, 0, 1]])
         return Affine(np.linalg.inv(A)[:2])
 
@@ -402,7 +421,8 @@ def main():
     args = p.parse_args()
 
     sides = json.load(open(args.sides))
-    to_board = {"front": IDENTITY, "back": Affine(sides["back_to_front"]["matrix"])}
+    b2f = sides["back_to_front"]
+    to_board = {"front": IDENTITY, "back": Affine(b2f["matrix"], b2f.get("local_correction"))}
     board = pcbnew.BOARD()
     board.SetCopperLayerCount(2)
     board.SetLayerName(pcbnew.User_1, "Scan.Front")
