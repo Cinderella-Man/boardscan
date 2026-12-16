@@ -110,21 +110,36 @@ the outside of the ring or joint. `measured` says which.
 
 | | mounting | th_pad | unknown (test points) |
 |---|---|---|---|
-| front | 18 (4 corner holes, 3.2–3.3 mm; 3 unplated 1.5 mm holes by the bracket; 11 copper rings, 5.6 mm with 3.1–3.2 mm holes) | 37 | 8 |
-| back | 19 (the 6 screw rings are 8–9.5 mm, measured outside) | 42 | 3 |
+| front | 18 (4 corner holes, 3.2–3.3 mm; 3 unplated 1.5 mm holes by the bracket; 11 copper rings, 5.6 mm with 3.1–3.2 mm holes) | 41 | 8 |
+| back | 19 (the 6 screw rings are 8–9.5 mm, measured outside) | 46 | 3 |
+
+**Guided search** (in `register_sides.py`, after the registration). A mounting hole or a
+through-hole pad found on one side only goes through the board, so the other side is measured
+at the mapped place, with the first side's size. It is tried as a copper ring, a joint, a hole,
+and as any outline near that size (the colour just inside against just outside). The fit is
+accepted if:
+- the circle fits within 8 % of the radius with half the rays agreeing, or within 3 % with a
+  third of them (a ring half under a connector's body);
+- it lies within 0.35 mm of the prediction;
+- it is 0.6 to 1.6 times the size.
+
+This found 4 more on each side (`found_as: guided`). On the front, 4 of the power connector's 6
+rings now show (shaded, half under the pins), and about 15 of the display connector's 24 pins.
 
 Hand-checked on three crops of 45–60 × 70 mm (every detection drawn at full size, counted by
 eye):
-- front, power-connector corner: 6 right, 0 false, 6 missed (the J10 rings, in shade and half
-  under the connector's pins);
-- front, display-connector side: about 23 right, 0 false, about 12 missed (connector pins on
+- front, power-connector corner: 10 right, 0 false, 2 missed. Of the J10 rings, which are in
+  shade and half under the connector's pins, 4 of 6 are found with the guided search and none
+  without it; the 2 missed are the square pin-1 pad and a ring fully under a pin;
+- front, display-connector side: about 26 right, 0 false, about 9 missed (connector pins on
   square pads). Its 12 plated oval slots are not round, so they aren't looked for;
 - back, power connector: 10 right, 1 false (a via of a mounting ring's via circle reported as
   a pad), 7 missed (a dome, the square pin-1 pad, the connector's two plastic pegs, and 4
   fan-connector joints on white silkscreen).
 
-So precision is high and recall is about two thirds for through-hole pins. The mounting holes
-are all found.
+So precision is high and recall is about three quarters for through-hole pins. The fan
+connector's pins can't be seen from the front at all: they are inside its white housing. The
+mounting holes are all found.
 
 ## Vias
 
@@ -142,24 +157,37 @@ correlation discards contrast. What works:
    input is √L*, a*, b*, and the answer is averaged over four quarter turns. It was trained on
    1,060 patches labelled by eye on contact sheets (244 vias), in three rounds. Each round
    labelled what the previous model got wrong or wasn't sure about. Five-fold cross-validation
-   gives precision 0.95 and recall 0.95 at p = 0.5.
+   gives precision 0.94 and recall 0.97 at p = 0.5.
 3. **The hole is measured** at full size: rays from the centre, and a circle fitted to where
    the hole's darkness ends. Median hole diameter: 0.19 mm front, 0.17 mm back.
 
 ![Vias found on the front (left) and the back (right); green: seen on both sides](img/registration_vias.jpg)
 
-Result: **1,922 vias on the front, 3,879 on the back.** Hand-checked on 8 crops of 8 × 6 to
-12 × 9 mm. A via counts as missed if a hole with a rim, or a clear dark hole in the
-silkscreen, has no circle:
+Result: **1,588 vias on the front, 3,864 on the back.** They were checked in two ways.
+
+First, 8 hand-checked crops of 8 × 6 to 12 × 9 mm. A via counts as missed if a hole with a
+rim, or a clear dark hole in the silkscreen, has no circle:
 
 | side | crops | found | false | missed | precision | recall |
 |---|---|---|---|---|---|---|
-| front | 5 (chip edge, passives, a via field between solder balls, a via grid, the GPU ring) | 57 | 3 | 3 | 0.95 | 0.95 |
+| front | 5 (chip edge, passives, a via field between solder balls, a via grid, the GPU ring) | 57 | 0 | 3 | 1.00 | 0.95 |
 | back | 3 (under the GPU, passives, a via row by the silkscreen) | 71 | 1 | 7 | 0.99 | 0.91 |
 
+Second, because the crops are mostly plain mask, 100 detections per side picked at random
+from the whole board and looked at one by one. On the back 98–99 are vias (1 is a dirt speck,
+1 is unsure). On the front 89–95 are: 5 are clearly not vias (dark gaps in white silkscreen,
+the GPU's teal substrate, a silkscreen arc), and 6 are unsure, mostly dark spots at the edge
+of silkscreen.
+
 The misses are small holes with no visible rim, vias with debris or a fibre on them, and vias
-touching silkscreen. The false hits are dirt specks and a fibre's end. The front shows fewer
-vias than the back because many of them sit under parts (the GPU, the memory chips).
+touching silkscreen. The front shows fewer vias than the back because many of them sit under
+parts (the GPU, the memory chips).
+
+`tools/via_train.py` makes the contact sheets, collects the labels and retrains the network.
+`tools/via_labels.json` holds the 1,060 labels: the places in side mm and via or not. Training
+is seeded and runs PyTorch deterministically, so `via_train.py train tools/via_labels.json
+--front ... --back ...` rebuilds `tools/via_cnn.onnx` byte for byte (on the same PyTorch
+version). PyTorch is only needed for training.
 
 ## Back to front
 
@@ -169,21 +197,29 @@ vias than the back because many of them sit under parts (the GPU, the memory chi
    footprint's rings, the bracket-side holes, the display connector's joints) give a
    mirrored similarity at 99 µm RMS and an affine at 91 µm.
 3. **Vias** are paired the same way, with a local correction (below) refitted at each
-   tolerance (0.3, 0.15, 0.08 mm): 1,217 pairs.
-4. **One affine** is fitted on all 1,246 pairs: **87.8 µm RMS** (max 0.30 mm). A similarity
-   gives 96.8 µm. The two sides' scales differ: the affine's scale is 0.99952 in x and
-   0.99806 in y. So the back comes out 0.05 % larger than the front in x and 0.19 % in y,
-   which is 0.2 mm over the card's height. The turn is −0.066° and the shear 0.002°.
+   tolerance (0.3, 0.15, 0.08 mm): 1,162 pairs.
+4. **One affine** is fitted on all 1,191 pairs: **87.2 µm RMS** (max 0.30 mm). A similarity
+   gives 96.4 µm. The two sides' scales differ: the affine's scale is 0.99954 in x and
+   0.99809 in y. So the back comes out 0.05 % larger than the front in x and 0.19 % in y,
+   which is 0.2 mm over the card's height. The turn is −0.066° and the shear 0.006°.
 5. **Local correction**: the residuals of all pairs, smoothed with a Gaussian kernel (2 mm)
    that fades to no correction where there are no pairs. It fits the pairs to **32 µm RMS**.
-   Leave-one-out, where each pair is predicted from all the others, gives **51 µm RMS** (90 %
+   Leave-one-out, where each pair is predicted from all the others, gives **50 µm RMS** (90 %
    within 76 µm). That is the honest number for a point that wasn't used.
 6. **Seen on both sides**: mutual nearest neighbours after the correction, within 0.1 mm for
-   vias and 0.3 mm otherwise. That gives **1,223 through vias**, 17 mounting holes and about
-   15 through-hole pads. Most of the front's other vias are hidden on the back by parts or
+   vias and 0.3 mm otherwise. That gives **1,165 through vias**, 17 mounting holes and about
+   20 through-hole pads. Most of the front's other vias are hidden on the back by parts or
    labels, and the other way round.
 
-![Residuals of the 1,223 through vias, affine alone and with the local correction](img/registration_residuals.jpg)
+How many of the through vias are chance? As a control, the mapped back vias were shifted by
+fixed offsets and paired again with the same rule. Off-grid shifts (0.5 mm diagonally, 0.37 /
+−0.23 mm, 1.3 / 0.9 mm and a few mm) give 1 to 10 pairs instead of 1,165, so under 1 % come
+from chance. A shift of exactly 0.7 mm along x or y gives 83–145. That is the via grids' own
+pitch, so a shifted grid lands on its neighbours. It isn't chance, and it doesn't matter while
+the registration error (0.05 mm) is far below the pitch. With a looser 0.25 mm rule, off-grid
+shifts give 13–73 and grid shifts 265–352 out of 1,192, which is why 0.1 mm is used.
+
+![Residuals of the through vias, affine alone and with the local correction](img/registration_residuals.jpg)
 
 Left: the affine alone leaves errors of up to 0.3 mm that change direction from region to
 region. Right: with the local correction, what's left is mostly noise.

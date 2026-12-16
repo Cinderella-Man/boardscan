@@ -400,6 +400,59 @@ def loo_rms(pts, res, h_mm, w0=0.3):
     return float(np.sqrt(np.mean(err ** 2))), err
 
 
+# ---------------------------------------------------------------- guided search
+def guided_search(F, B, pf, pb, kf, kb, to_board, from_board, tol_mm=0.3):
+    """For every mounting hole and through-hole pad seen on one side only, measure the other
+    side at the mapped place, as a copper ring, a solder joint or a hole, with the size from
+    the first side. Accepted if the circle fits (rms within 8 % of the radius with half the
+    rays agreeing, or within 3 % with a third of them, for a ring half under a connector),
+    lies within 0.35 mm of the prediction and is 0.6 to 1.6 times the size. Added holes get
+    found_as "guided". -> {side: count}"""
+    import find_holes as fh
+    from scipy.spatial import cKDTree
+    added = {"front": 0, "back": 0}
+    big = lambda k: k in ("mounting", "th_pad")
+    qb = to_board(pb) if len(pb) else pb
+    for src, dst, P_src, P_dst_board, k_src, mapper, dst_side in (
+            (F, B, pf, qb, kf, from_board, "back"),
+            (B, F, qb, pf, kb, lambda p: np.atleast_2d(p), "front")):
+        tree = cKDTree(P_dst_board) if len(P_dst_board) else None
+        for i, h in enumerate(src["holes"][:len(k_src)]):     # not the ones just added
+            if not big(k_src[i]):
+                continue
+            if tree is not None and tree.query(P_src[i])[0] < tol_mm:
+                continue                                   # already seen there
+            x, y = mapper(P_src[i])[0] * PX_PER_MM
+            r0 = (h.get("outer_mm") or h["d_mm"]) / 2 * PX_PER_MM
+            best = None
+            for kind in ("ring", "joint", "bed", "edge"):
+                try:
+                    res = fh.refine_round(dst["scan"], kind, x, y, r0)
+                except Exception:
+                    res = None
+                if res is None:
+                    continue
+                # a ring half under a connector's body: fewer rays, but they must fit well
+                fits = ((res["cover_out"] >= 0.5 and res["rms_out"] <= max(3.0, 0.08 * res["r_out"])) or
+                        (res["cover_out"] >= 0.33 and res["rms_out"] <= max(3.0, 0.03 * res["r_out"])))
+                ok = (fits and math.hypot(res["cx"] - x, res["cy"] - y) < 0.35 * PX_PER_MM and
+                      0.6 * r0 < res["r_out"] < 1.6 * r0)
+                if ok and (best is None or res["rms_out"] / res["r_out"] < best["rms_out"] / best["r_out"]):
+                    best = res
+            if best is None:
+                continue
+            if best["kind"] == "edge":
+                best["kind"] = "ring"                      # an outline without a hole found
+            d = fh.classify(best)
+            if d["class"] == "via":
+                d["class"] = "th_pad"
+            j = fh.to_json(d, dst_side)
+            j["found_as"] = "guided"
+            dst["holes"].append(j)
+            added[dst_side] += 1
+    return added
+
+
 # ---------------------------------------------------------------- pictures
 def back_on_front(back, M, x0, y0, n, f=1):
     """The back, mirrored and mapped onto a square of the front: front pixels x0..x0+n,
@@ -473,6 +526,8 @@ def main():
     p.add_argument("--review", help="folder for the check pictures")
     p.add_argument("--eps-mm", type=float, default=0.03,
                    help="how far the outline polygon may leave the measured edge (0.03)")
+    p.add_argument("--no-guided", action="store_true",
+                   help="don't look for one side's through-hole features on the other side")
     p.add_argument("--tol-mm", type=float, default=0.3,
                    help="a hole on one side and a mapped hole on the other closer than this are "
                         "the same hole (0.3)")
@@ -560,6 +615,26 @@ def main():
     def to_board(pts):
         q = apply(M, pts)
         return q + field(q) if field is not None else q
+
+    def from_board(pts):
+        Li = np.linalg.inv(M[:, :2])
+        q = np.atleast_2d(pts).astype(float)
+        b = (q - M[:, 2]) @ Li.T
+        for _ in range(3):
+            if field is not None:
+                b = (q - field(apply(M, b)) - M[:, 2]) @ Li.T
+        return b
+
+    # 3b. a through-hole pin or mounting hole found on one side goes through: look for it at
+    # the mapped place on the other side (rings in shade, pads hidden among others)
+    if not args.no_guided:
+        added = guided_search(F, B, pf, pb, kf, kb, to_board, from_board)
+        for side, n_ in added.items():
+            print(f"  guided search on the {side}: {n_} more round features", flush=True)
+        pf = np.array([[h["x_mm"], h["y_mm"]] for h in F["holes"]]).reshape(-1, 2)
+        pb = np.array([[h["x_mm"], h["y_mm"]] for h in B["holes"]]).reshape(-1, 2)
+        kf = np.array([h["kind"] for h in F["holes"]])
+        kb = np.array([h["kind"] for h in B["holes"]])
 
     # 4. seen on both sides: mutual nearest within tol (0.1 mm for vias), after the field
     qb = to_board(pb) if len(pb) else pb
