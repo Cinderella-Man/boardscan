@@ -4,6 +4,7 @@
   find_copper.py SCAN.jpg OUT_DIR --side front|back [--region X0,Y0,X1,Y1] [--tall MASK.npy]
                  [--parts PARTS.json] [--outline SIDES.json] [--cache] [--dots] [--workers 8]
   find_copper.py match COPPER_FRONT.json COPPER_BACK.json SIDES.json OUT.json
+  find_copper.py parts COPPER.json PARTS.json OUT.json [X0,Y0,X1,Y1 mm]
 
 SCAN.jpg is one side of the board, squared (square.py) and at full size (about 4 µm per pixel).
 Everything is worked out at half size (about 8 µm per pixel), which still puts 5-7 pixels across
@@ -24,7 +25,10 @@ What it finds, and how (docs/copper.md has the numbers and the reasons):
 - Groups: union-find over segments, pads and vias. Bends join two ends, T-joins are limited, a
   trace end reaches 0.2 mm into a pad or via, a trace that passes a via doesn't join it. A group
   ends where the copper goes under a part, under silkscreen at an angle, or into the board.
-- `match`: vias seen at the same place on both sides (through the registration of the sides).
+- `match`: vias seen at the same place on both sides (through the registration of the sides),
+  and the dark-dot via candidates (--dots) that the other side confirms (read back with --confirmed).
+- `parts`: per pin of find_parts.py's parts, the vias beside it and the other parts' pins that
+  the same track group reaches.
 
 Outputs in OUT_DIR, named copper_<side>.*: the JSON (tracks, zones (empty: pours don't show),
 ends, pads, vias, pad_vias, groups) and an overlay picture with one colour per group.
@@ -59,6 +63,7 @@ SILK_GAP_MM = 0.6                       # a trace may vanish under silkscreen fo
 TEE_MIN_MM = 0.5                        # shorter pieces don't make T-joins
 EDGE_TEES = 3                           # a line this many traces end on is an edge: dropped
 MAX_TEES = 2                            # a line this many trace ends land on takes no T-joins
+CONFIRM_MM = 0.12                       # a dark dot is a via if the other side has one this close
 THROUGH_MM = 0.25                       # a back via this close to a front via (registered) is the same hole
 OUTLINE_MARGIN_MM = 0.3                 # tracks and vias this close to the board edge are dropped
 BODY_MAX_MM = 30.0                      # larger 'parts' (the card edge) aren't masked as bodies
@@ -633,9 +638,9 @@ def find_vias(bgr, px_mm, mask=None, clear=None, d_mm=(0.13, 0.5)):
     r0, r1 = d_mm[0] * px_mm / 2, d_mm[1] * px_mm / 2
     c = cv2.HoughCircles(u8, cv2.HOUGH_GRADIENT_ALT, dp=1.0, minDist=r0 * 1.5, param1=60,
                          param2=VIA_ROUND, minRadius=int(r0), maxRadius=int(r1))
-    out = dark_dots(g, px_mm, mask, clear) if DOTS else []
+    out = []
     if c is None:
-        return out
+        c = np.zeros((1, 0, 3), np.float32)
     H, W = g.shape
     for x, y, r in c[0]:
         xi, yi = int(round(x)), int(round(y))
@@ -649,9 +654,10 @@ def find_vias(bgr, px_mm, mask=None, clear=None, d_mm=(0.13, 0.5)):
         rim = np.percentile(win[np.abs(dd - r) <= 1.5], 75)
         if rim - inner < VIA_CONTRAST:
             continue
-        if any(math.hypot(xi - o[0], yi - o[1]) < max(r, o[2]) for o in out):
-            continue                                   # found as a dark dot already
         out.append((xi, yi, float(r), 'rim'))
+    if DOTS:                                       # dots only where no rim was found
+        out += [d for d in dark_dots(g, px_mm, mask, clear)
+                if not any(math.hypot(d[0] - o[0], d[1] - o[1]) < max(d[2], o[2]) for o in out)]
     return out
 
 
@@ -1015,7 +1021,7 @@ def detect(region, px_mm, tall=None, parts=None, px_mm_full=PX_MM_FULL, workers=
 
 
 def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL, tall=None, parts=None,
-        cache=None, outline_mm=None, log=print):
+        cache=None, outline_mm=None, extra_vias_mm=None, log=print):
     """Everything for one side (or a region of it, in full-size pixels). Detection results
     are kept in `cache` (.npz) and reused when it exists, so grouping can be redone quickly."""
     global IMG
@@ -1036,14 +1042,32 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
         widths = [None if np.isnan(w) else float(w) for w in z['widths']]
         metal = np.unpackbits(z['metal'])[:(region[3] - region[1]) * (region[2] - region[0])].reshape(
             region[3] - region[1], region[2] - region[0]).astype(bool)
-        vias = [(int(v[0]), int(v[1]), float(v[2]), 'via') for v in z['vias']]
+        vias = [(int(v[0]), int(v[1]), float(v[2]), 'dot' if len(v) > 3 and v[3] else 'rim') for v in z['vias']]
         log(f"reused {cache}: {len(segs)} segments, {len(vias)} vias")
     else:
         segs, widths, metal, vias = detect(region, px_mm, tall, parts, px_mm_full, workers, log, t0)
         if cache:
             np.savez_compressed(cache, region=np.array(region), segs=np.array(segs, np.float32).reshape(-1, 5),
                                 widths=np.array([np.nan if w is None else w for w in widths], np.float32),
-                                metal=np.packbits(metal), vias=np.array([v[:3] for v in vias], np.float32).reshape(-1, 3))
+                                metal=np.packbits(metal),
+                                vias=np.array([(v[0], v[1], v[2], 1.0 if v[3] == 'dot' else 0.0) for v in vias],
+                                              np.float32).reshape(-1, 4))
+    # plain dark dots are only candidates: they count as vias where the other side confirms
+    # them (find_copper.py match writes those, --confirmed reads them back)
+    dots = [v for v in vias if v[3] == 'dot']
+    vias = [v for v in vias if v[3] != 'dot']
+    res_dots = [((2 * (x + region[0]) + 0.5) / px_mm_full, (2 * (y + region[1]) + 0.5) / px_mm_full, 4 * r / px_mm_full)
+                for x, y, r, _ in dots]
+    if extra_vias_mm:
+        added = 0
+        for xm, ym, dm in extra_vias_mm:
+            x, y = int(round((xm * px_mm_full - 0.5) / 2 - region[0])), int(round((ym * px_mm_full - 0.5) / 2 - region[1]))
+            r = dm * px_mm_full / 4
+            if 0 <= x < metal.shape[1] and 0 <= y < metal.shape[0] and \
+                    not any(abs(x - v[0]) < r + v[2] and abs(y - v[1]) < r + v[2] for v in vias):
+                vias.append((x, y, r, 'both sides'))
+                added += 1
+        log(f"vias confirmed from the other side added: {added}")
     if outline_mm is not None:                  # nothing on or beyond the board's edge
         def to_mm(x, y):
             return (2 * (x + region[0]) + 0.5) / px_mm_full, (2 * (y + region[1]) + 0.5) / px_mm_full
@@ -1141,7 +1165,7 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
     log(f"pads: {len(pads)}, vias: {len(vias)}, {time.time() - t0:.0f} s")
     seg_g, pad_g, via_g, kinds = connect(segs, pad_lab, pads, vias, px_mm, extra=corner_pairs)
     n = int(max([0] + list(seg_g) + list(pad_g) + list(via_g))) + 1
-    return dict(region=region, segs=segs, widths=widths, pads=pads, vias=vias, n=n, seg_group=seg_g,
+    return dict(region=region, segs=segs, widths=widths, pads=pads, vias=vias, n=n, seg_group=seg_g, dots=res_dots,
                 pad_group=pad_g, via_group=via_g, end_kind=kinds, pad_lab=pad_lab, px_mm=px_mm, t0=t0)
 
 
@@ -1241,6 +1265,7 @@ def report(res, side, image, px_mm_full=PX_MM_FULL, min_lonely_mm=1.0):
     return dict(side=side, image=image, px_per_mm=px_mm_full,
                 region_px=[2 * res['region'][0], 2 * res['region'][1], 2 * res['region'][2], 2 * res['region'][3]],
                 tracks=tracks, zones=[], ends=ends, pads=pads, vias=vias, pad_vias=pad_vias, groups=groups,
+                via_candidates=[dict(x_mm=round(x, 4), y_mm=round(y, 4), d_mm=round(d, 3)) for x, y, d in res.get('dots', [])],
                 dropped_lonely_tracks=int(sum(1 for g in seg_group if lonely[g])))
 
 
@@ -1298,13 +1323,130 @@ def match_vias(front, back, back_to_front, tol_mm=THROUGH_MM):
     return pairs
 
 
+def confirm_dots(front, back, back_to_front, tol_mm=CONFIRM_MM):
+    """Dark-dot candidates (via_candidates) that have a via or another candidate at the same
+    registered spot on the other side: a through via seen faintly. Returns
+    {'front': [(x, y, d)], 'back': [...]} in each side's millimetres."""
+    from scipy.spatial import cKDTree
+    M = np.vstack([np.array(back_to_front, float), [0, 0, 1]])
+    Minv = np.linalg.inv(M)
+
+    def pts(rep, key):
+        return np.array([(v['x_mm'], v['y_mm']) for v in rep.get(key, [])]).reshape(-1, 2)
+
+    def move(P, A):
+        return P @ A[:2, :2].T + A[:2, 2]
+
+    out = {}
+    for side, rep, other in (('front', front, back), ('back', back, front)):
+        cand = rep.get('via_candidates', [])
+        if not cand:
+            out[side] = []
+            continue
+        targets = np.concatenate([pts(other, 'vias'), pts(other, 'via_candidates')])
+        if not len(targets):
+            out[side] = []
+            continue
+        # `other` points moved into this side's millimetres
+        oth = move(targets, M) if side == 'front' else move(targets, Minv)
+        d, _ = cKDTree(oth).query(pts(rep, 'via_candidates'))
+        out[side] = [(c['x_mm'], c['y_mm'], c['d_mm']) for c, dd in zip(cand, d) if dd <= tol_mm]
+    return out
+
+
+def part_evidence(cu, parts, region_mm=None):
+    """Copper evidence per pin of find_parts.py's parts: the vias within 0.3 / 0.6 / 1.0 mm of
+    each pad's edge, and the other parts' pins that the same track group reaches (a track end
+    within 0.25 mm of the pad, or a free end continued up to 0.6 mm along its direction, since
+    the last bit before a pad often hides under silkscreen). Links between the pins of one
+    part are left out: they are a line along the part's body."""
+    from scipy.spatial import cKDTree
+    import collections
+
+    def rect_d(px, py, q):
+        return math.hypot(max(abs(px - q['x']) - q['w'] / 2, 0), max(abs(py - q['y']) - q['h'] / 2, 0))
+
+    bp = []
+    for p in parts:
+        name = p.get('designator') or p['id']
+        for k, q in enumerate(p.get('pads') or []):
+            bp.append(dict(part=name, pin=k + 1, x=q['x_mm'], y=q['y_mm'], w=q['w_mm'], h=q['h_mm']))
+    if not bp:
+        return []
+    tree = cKDTree(np.array([(q['x'], q['y']) for q in bp]))
+    free_ends = {(round(e['x_mm'], 4), round(e['y_mm'], 4)) for e in cu['ends']}
+    reach = collections.defaultdict(set)
+    for t in cu['tracks']:
+        L = math.hypot(t['x2_mm'] - t['x1_mm'], t['y2_mm'] - t['y1_mm']) or 1e-9
+        ux, uy = (t['x2_mm'] - t['x1_mm']) / L, (t['y2_mm'] - t['y1_mm']) / L
+        for ex, ey, dx, dy in ((t['x1_mm'], t['y1_mm'], -ux, -uy), (t['x2_mm'], t['y2_mm'], ux, uy)):
+            steps = np.arange(0, 0.6 + 1e-9, 0.05) if (round(ex, 4), round(ey, 4)) in free_ends else [0.0]
+            for st in steps:
+                px_, py_ = ex + dx * st, ey + dy * st
+                hit = [i for i in tree.query_ball_point((px_, py_), 3.0)
+                       if rect_d(px_, py_, bp[i]) <= (0.25 if st == 0 else 0.05)]
+                for i in hit:
+                    reach[i].add(t['group'])
+                if hit:
+                    break
+    g2pins = collections.defaultdict(set)
+    for i, gs in reach.items():
+        for g in gs:
+            g2pins[g].add(i)
+    V = np.array([(v['x_mm'], v['y_mm']) for v in cu['vias']]).reshape(-1, 2)
+    vt = cKDTree(V) if len(V) else None
+    out = []
+    for p in parts:
+        name = p.get('designator') or p['id']
+        if region_mm and not (region_mm[0] <= p['x_mm'] <= region_mm[2] and region_mm[1] <= p['y_mm'] <= region_mm[3]):
+            continue
+        pins = []
+        for i, q in enumerate(bp):
+            if q['part'] != name:
+                continue
+            counts, ids = [], []
+            for lim in (0.3, 0.6, 1.0):
+                near = [j for j in (vt.query_ball_point((q['x'], q['y']), max(q['w'], q['h']) / 2 + lim + 0.3) if vt else [])
+                        if rect_d(V[j][0], V[j][1], q) <= lim]
+                counts.append(len(near))
+                if lim == 0.6:
+                    ids = [int(cu['vias'][j]['id']) for j in near]
+            links = sorted({f"{bp[k]['part']}.{bp[k]['pin']}" for g in reach.get(i, ()) for k in g2pins[g]
+                            if bp[k]['part'] != name})
+            pins.append(dict(pin=q['pin'], x_mm=q['x'], y_mm=q['y'], vias_0_3mm=counts[0], vias_0_6mm=counts[1],
+                             vias_1mm=counts[2], via_ids=ids, tracks_to=links,
+                             groups=sorted({int(g) for g in reach.get(i, ())})))
+        out.append(dict(designator=name, package=p.get('package'), x_mm=p['x_mm'], y_mm=p['y_mm'], pins=pins))
+    return sorted(out, key=lambda r: r['designator'])
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'parts':
+        # find_copper.py parts COPPER.json PARTS.json OUT.json [X0,Y0,X1,Y1 in mm]
+        cu, parts = json.load(open(sys.argv[2])), json.load(open(sys.argv[3]))['parts']
+        region = [float(v) for v in sys.argv[5].split(',')] if len(sys.argv) > 5 else None
+        rep = part_evidence(cu, parts, region)
+        json.dump(dict(region_mm=region, parts=rep), open(sys.argv[4], 'w'), indent=1)
+        lines = ['Pins in find_parts.py\'s pad order. vias: within 0.3 / 0.6 / 1.0 mm of the pad edge. '
+                 'tracks to: other parts\' pins reached by the same track group.', '']
+        for r in rep:
+            lines.append(f"## {r['designator']} ({r['package']})")
+            lines += [f"- pin {q['pin']}: vias {q['vias_0_3mm']} / {q['vias_0_6mm']} / {q['vias_1mm']}; tracks to: "
+                      f"{', '.join(q['tracks_to']) or '-'}" for q in r['pins']]
+            lines.append('')
+        open(os.path.splitext(sys.argv[4])[0] + '.md', 'w').write('\n'.join(lines))
+        print(f"{len(rep)} parts, {sum(len(r['pins']) for r in rep)} pins, "
+              f"{sum(1 for r in rep for q in r['pins'] if q['tracks_to'])} with a track to another part, "
+              f"{sum(1 for r in rep for q in r['pins'] if q['vias_0_3mm'])} with vias within 0.3 mm")
+        return
     if len(sys.argv) > 1 and sys.argv[1] == 'match':
         # find_copper.py match copper_front.json copper_back.json SIDES.json OUT.json
         front, back, sides = (json.load(open(f)) for f in sys.argv[2:5])
         pairs = match_vias(front, back, sides['back_to_front']['matrix'])
+        confirmed = confirm_dots(front, back, sides['back_to_front']['matrix'])
         json.dump(dict(through_vias=pairs, tol_mm=THROUGH_MM, front_vias=len(front['vias']),
-                       back_vias=len(back['vias'])), open(sys.argv[5], 'w'))
+                       back_vias=len(back['vias']), confirmed=confirmed), open(sys.argv[5], 'w'))
+        print(f"dark dots confirmed by the other side: {len(confirmed['front'])} front, {len(confirmed['back'])} back")
         print(f"{len(pairs)} vias seen on both sides (of {len(front['vias'])} front, {len(back['vias'])} back)")
         return
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -1316,7 +1458,8 @@ def main():
     ap.add_argument('--tall', help='.npy bool mask of tall parts at half size, to skip their tops')
     ap.add_argument('--parts', help="find_parts.py's JSON for this side: skip part bodies")
     ap.add_argument('--outline', help="register_sides.py's JSON: drop tracks and vias on or beyond the board's edge")
-    ap.add_argument('--dots', action='store_true', help='also find vias as plain dark dots (more found, more false)')
+    ap.add_argument('--dots', action='store_true', help='also find dark dots as via candidates (via_candidates)')
+    ap.add_argument('--confirmed', help="match's JSON: add the dark dots the other side confirms as vias")
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--tag', default='', help='suffix for the output names')
     ap.add_argument('--cache', action='store_true', help='keep (and reuse) the detections in OUT_DIR')
@@ -1329,7 +1472,8 @@ def main():
     base = os.path.join(a.out_dir, f"copper_{a.side}{a.tag}")
     res = run(a.scan, a.out_dir, a.side, region, a.workers, a.px_mm, tall, a.parts,
               cache=base + '_cache.npz' if a.cache else None,
-              outline_mm=json.load(open(a.outline))['outline_mm'][a.side] if a.outline else None)
+              outline_mm=json.load(open(a.outline))['outline_mm'][a.side] if a.outline else None,
+              extra_vias_mm=json.load(open(a.confirmed))['confirmed'][a.side] if a.confirmed else None)
     rep = report(res, a.side, os.path.basename(a.scan), a.px_mm)
     with open(base + '.json', 'w') as f:
         json.dump(rep, f)

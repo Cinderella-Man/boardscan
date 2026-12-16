@@ -10,7 +10,12 @@ find_copper.py scans/card/front_square.jpg out/ --side front --tall front_tall_h
                --outline sides.json --cache
 find_copper.py scans/card/back_square.jpg out/ --side back --region 19000,24000,38000,29500
 find_copper.py match out/copper_front.json out/copper_back.json sides.json out/copper_vias_both.json
+find_copper.py parts out/copper_front.json parts_front.json out/parts_copper_front.json
 ```
+
+The full run on this card was: both sides with `--tall --outline --parts --dots --cache`, then
+`match`, then both sides again from the cache with `--confirmed out/copper_vias_both.json`,
+then `match` once more.
 
 Options:
 - `--region X0,Y0,X1,Y1` (full-size pixels) limits the work to a part of the board.
@@ -19,8 +24,12 @@ Options:
 - `--outline` takes `register_sides.py`'s JSON and drops tracks and vias on or beyond the board's
   edge (within 0.3 mm of the outline), where the edge and the bed read as ridges too.
 - `--cache` keeps the detections, so the grouping can be redone in under a minute.
-- `--dots` also looks for vias as plain dark dots (see Vias).
-- `match` pairs the vias of the two sides through the registration (see Vias on both sides).
+- `--dots` also collects plain dark dots as via candidates, and `--confirmed` adds the ones
+  that the other side confirms (see Vias).
+- `match` pairs the vias of the two sides through the registration (see Vias on both sides) and
+  confirms dark-dot candidates.
+- `parts` lists, for every pin of `find_parts.py`'s parts, the vias beside it and the other
+  parts' pins that the same track group reaches.
 
 A whole side takes about 4-6 minutes on 10 cores, most of it in finding vias.
 
@@ -126,12 +135,20 @@ long passed the gloss test. Every trace that ended at the silkscreen then reache
    - its rim is light all round (the loop of a silkscreen 0, 6, 8 or 9);
    - a line at least 0.6 mm long runs through it or past it (within 1.15 radii) without ending
      there. Between two traces of a bus, the transform likes to take the two ridges for a rim.
-3. `--dots` adds a second finder for small vias that show only as dark dots: peaks of a
-   scale-normalised Laplacian of Gaussian, where the inside is at least 4 grey levels darker and
-   at most 0.6 of the ring around it, darker in every quarter, and at least 0.1 mm clear of
-   anything bright. It finds more vias (11 instead of 8 of 20 in one via row), but it also fires
-   on the dark gaps along MOSFET bodies, so it is off by default. With part bodies from
-   `--parts` it is worth trying again.
+3. Small vias often show only as dark dots, with no rim. `--dots` collects them as candidates:
+   - peaks of a scale-normalised Laplacian of Gaussian (radius 0.055-0.13 mm);
+   - the inside at least 4 grey levels darker than the ring around it, at most 0.6 of its
+     level, and darker in every quarter;
+   - at least 0.1 mm clear of anything bright, exposed copper included;
+   - only where no rim was found.
+
+   On their own they are too often wrong: dark spots inside pads, on drain tabs, along MOSFET
+   bodies. But most small vias go through the board, and the registration of the two sides is
+   good to 0.09 mm. So a candidate counts as a via only when the other side has a via or a
+   candidate within 0.12 mm (`match`, then `--confirmed`):
+   - this adds 54 vias on the front and 36 on the back;
+   - shifting one side by off-grid amounts confirms 6-14 by chance (median 10) out of the
+     front's 60, so about 5 in 6 are real.
 
 **Groups** are made with union-find over segments, pads and vias:
 - *Bends.* Two segment ends within 0.05 mm are joined, but only if no third end is there. Three
@@ -173,14 +190,15 @@ With `--tall`, `--outline` and `--parts` (session B's part bodies, empty footpri
 
 | | front (component side) | back |
 |---|---|---|
-| tracks | 7004 segments, 8.4 m | 6500 segments, 5.5 m |
+| tracks | 6994 segments, 8.4 m | 6418 segments, 5.5 m |
 | pads | 2853 | 2536 |
-| vias | 1961 | 3581 |
-| groups | 6239, largest 27 items | 7140, largest 41 items |
-| groups with 2 or more pads and vias | 236 | 279 |
-| track ends: at a pad / at a via / open | 299 / 139 / 3902 | 306 / 375 / 3318 |
-| pads with vias within 0.3 mm | 533 | 419 |
-| width p10 / p50 / p90 | 0.024 / 0.048 / 0.131 mm | 0.024 / 0.040 / 0.068 mm |
+| vias (of them confirmed dark dots) | 2056 (54) | 3655 (36) |
+| groups | 6329, largest 27 items | 7226, largest 41 items |
+| groups with 2 or more pads and vias | 239 | 276 |
+| track ends: at a pad / at a via / open | 298 / 134 / 3896 | 306 / 318 / 3284 |
+| pads with vias within 0.3 mm | 544 | 424 |
+| width p10 / p50 / p90 | 0.024 / 0.048 / 0.131 mm | 0.024 / 0.040 / 0.071 mm |
+| unconfirmed dark-dot candidates | 2087 | 697 |
 
 Segments include the short pieces that complete bends (1289 bends on the front, 1732 on the
 back) and that bridge silkscreen.
@@ -236,17 +254,19 @@ Vias, in the same crops plus two via fields:
 
 | crop | vias seen | found | false |
 |---|---|---|---|
-| front, two via rows under the MOSFETs beside L4 | 20 | 8 | 1 |
+| front, two via rows under the MOSFETs beside L4 | 20 | 9 | 1 |
 | F4 (0402 array) | 4 | 0 | 0 |
 | F5 (beside an IC) | 3 | 2 | 0 |
-| back, via field above the PCIe caps | 34 | 26 | 2 |
+| back, via field above the PCIe caps | 34 | 27 | 2 |
 | B3 | 4 | 3 | 0 |
 | B1 | 2 | 1 | 0 |
 | F2 | 1 | 0 | 0 |
 | F1 | 0 | 0 | 1 (on a silkscreen line) |
-| **total** | **68** | **40 (59 %)** | **4 (9 % of found)** |
+| **total** | **68** | **42 (62 %)** | **4 (9 % of found)** |
 
-Small vias of 0.2 mm on the front, with only a faint rim, are the ones most often missed.
+Small vias of 0.2 mm on the front, with only a faint rim, are the ones most often missed. In the
+back's via field the large vias sit in dishes 0.8 mm across, and the dishes' rims give four
+short curved false tracks.
 
 ### Long traces end to end
 
@@ -266,19 +286,32 @@ Small vias of 0.2 mm on the front, with only a faint rim, are the ones most ofte
 
 ### Vias on both sides
 
-Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). To estimate chance matches, the back vias were shifted by
-off-grid amounts (0.33-1.37 mm, in random directions). Via fields sit on a grid of about 0.7 mm,
-so shifts of whole grid steps line them up again and overstate chance.
+Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). To
+estimate chance matches, the back vias were shifted by off-grid amounts (0.33-1.37 mm, in random
+directions). Via fields sit on a grid of about 0.7 mm, so shifts of whole grid steps line them up
+again and overstate chance.
 
 | match within | pairs | shifted controls: median (range) |
 |---|---|---|
-| 0.10 mm | 474 | 8 (1-26) |
-| 0.15 mm | 647 | 18 (4-130) |
-| 0.25 mm | 742 | 75 (37-231) |
+| 0.10 mm | 546 | 8 (1-28) |
+| 0.15 mm | 741 | 19 (6-138) |
+| 0.25 mm | 840 | 82 (40-244) |
 
-So about 650 vias are seen on both sides, and the pairs within 0.1 mm are almost all real
-(median distance 0.085 mm, 90 % within 0.16 mm). `match` pairs one to one within 0.25 mm: 733
-pairs, out of 1961 front and 3581 back vias.
+So about 750 vias are seen on both sides, and the pairs within 0.1 mm are almost all real
+(median distance 0.084 mm, 90 % within 0.16 mm). `match` pairs one to one within 0.25 mm: 822
+pairs, out of 2056 front and 3655 back vias.
+
+### Per part
+
+`parts` with session B's parts gives, per pin, the vias beside it and the other parts' pins
+reached by the same track group:
+- front: 515 parts, 2744 pins; 33 pins have a track to another part's pin, and 542 have vias
+  within 0.3 mm;
+- back: 676 parts, 1439 pins; 18 and 200.
+
+In the power stage the MOSFETs' drain tabs have 1-3 vias within 0.3 mm (5-7 within 1 mm). Their
+other pins have almost none: the via rows sit 0.4-1.2 mm away, and only about half of those
+small vias are found.
 
 ## Limits
 
