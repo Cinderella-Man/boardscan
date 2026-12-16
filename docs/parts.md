@@ -8,12 +8,12 @@ fingers), x right, y down. The back is not mirrored here: a back-side scan is tr
 view of the back, and whoever builds the board mirrors the footprint when it goes on B.Cu.
 
 Made in one night on the sample card (an NVIDIA P106-090 mining card); numbers are from that
-card. **Headline:** front 327 fitted parts and 237 empty footprints, back 564 fitted and 246
+card. **Headline:** front 327 fitted parts and 238 empty footprints, back 569 fitted and 246
 empty; every fitted part has a KiCad footprint (from the library, or generated for the GDDR5
 memory and the power header; the GPU and the chokes are outlines). On six random crops never
 used in training, 90 % of the fitted chips are found and 90 % of what is found is right; all
 62 parts with a pin-1 mark have pin 1 on the right pad; the OCR reads 90-95 % of the printed
-designators right, and 219 parts carry one. The GPU power stage (15 MOSFETs, 5 chokes, 10
+designators right, and 222 parts carry one. The GPU power stage (15 MOSFETs, 5 chokes, 10
 cans, the uP9511S controller and the parts around them) was checked part by part by eye.
 
 ![Front, GPU power stage: MOSFETs, chokes, capacitors and the controller as footprints, chips in
@@ -84,9 +84,9 @@ label's `designator_source` says how many scales read it. Labels pair with parts
 a label whose own footprint wasn't found stays unpaired rather than land on a neighbour, and a
 text read twice goes to the closer part only.
 
-Counts on the sample card: front 327 fitted parts (267 chips from 0402 to 2512) and 237 empty
-footprints, 103 named, 22 labels unpaired; back 564 fitted (536 chips) and 246 empty, 116
-named, 35 labels unpaired. Most unpaired labels belong to footprints at the board's edges or in
+Counts on the sample card: front 327 fitted parts (267 chips from 0402 to 2512) and 238 empty
+footprints, 104 named, 21 labels unpaired; back 569 fitted (539 chips) and 246 empty, 118
+named, 33 labels unpaired. Most unpaired labels belong to footprints at the board's edges or in
 clusters whose pads aren't seen (under the bracket, empty multi-pin footprints).
 
 **Power stage, part by part.** The front from x 12 to 92 mm was looked over tile by tile against
