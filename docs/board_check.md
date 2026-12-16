@@ -4,18 +4,21 @@
 draws that board back onto the scans and looks at what lies under each pad. It answers a
 practical question: does every footprint sit on its part, at the right size?
 
-**In brief, on the sample card:**
-- Of 1,189 parts, the median pad score is **0.92** (the share of each pad's middle on bare
-  metal).
-- There is **no board-wide placement error**: the median best shift is under 0.1 mm on both
-  sides. 42 parts look shifted, and 43 fit another pad pitch better (most of them a smaller
-  package).
+**In brief, on the sample card** (the night's final board, 1,379 footprints: 895 fitted, 484
+empty):
+- The median pad score is **0.958** (quartiles 0.90 and 0.99; the share of each pad's middle on
+  bare metal).
+- There is **no board-wide placement error**. 23 parts look shifted, 14 fit another pad pitch
+  better, and 40 have a pad on mask (most of them chokes, MOSFETs and ICs whose terminals lie
+  under the body; see the limits).
 - Polarity is right on all **15 of 15** checked parts, and pad 1 lands on the read pin 1 on
-  all **62 of 62**.
-- The tracks sit on their traces (median offset **6 µm**); 847 of 8,354 show no ridge under
-  them.
-- The worst single error is **J10**'s footprint: rows 5.5 mm apart on a connector whose rows
-  are 4.2 mm apart.
+  all **62 of 62** (median 7 µm away).
+- The tracks sit on their traces: of 10,851 tracks, the median ridge contrast is 12.6 against
+  2.6 for the same tracks moved aside, and the median best sideways offset is **13 µm**. 1,359
+  (1.9 m) show no ridge under them.
+- The worst error found on the first board was **J10**'s footprint: rows 5.5 mm apart on a
+  connector whose rows are 4.2 mm apart. It now gets pads built from the measured joints, and
+  scores 0.985.
 
 ```bash
 python3 tools/board_check.py card.kicad_pcb sides.json scans/card/front_square.jpg \
@@ -94,6 +97,11 @@ to ±0.15 mm, to find where the ridge is strongest. A track is flagged **no_ridg
 contrast is under 4 (L*) and under 1.5 × the control.
 
 ## Results on the sample card
+
+The details below are from the first full board, before the parts tool's last passes and with
+the earlier copper. Per family on the final board: resistors 0.97, ceramic capacitors 0.93,
+SOT and PDFN transistors 0.99, through-hole capacitors 1.00, QFN/DFN 0.50, SOIC 0.46, chokes
+0.39, tantalums 0.45.
 
 1,189 footprints checked (502 on the front, 687 on the back; 11 through-hole parts checked
 from below; 367 marked DNP). The median score is 0.92 (quartiles 0.85 and 0.97). Medians per

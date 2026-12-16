@@ -389,7 +389,9 @@ each part as a symbol and each connected pin labelled with its net. Their inputs
 `register_sides.py`/`find_holes.py`, `find_parts.py` and `find_copper.py`. How it all fits, how
 to run it and how far it got on the sample card is in [docs/kicad.md](docs/kicad.md). In short:
 the parts and their footprints come out well, while the nets stay small pieces, because copper
-pours don't show through black solder mask and traces vanish under parts and into vias.
+pours don't show through black solder mask and traces vanish under parts and into vias. The
+sample card's board and schematics are in
+[boardscan-images](https://github.com/Cinderella-Man/boardscan-images/tree/main/kicad).
 
 ## Notes
 
@@ -457,7 +459,11 @@ photos afterwards only half worked, because the stitcher then placed them less c
 Lining each stack up with the shot focused on the board instead (now the default, `--reference
 board`) cut the slope of the offset along the four worst seams by 60-95 %. It also gives every
 photo the board's own scale, so the camera calibration holds for the merged photos too (lined
-up with a shot below the board, they had come out about 1 % larger than calibrated).
+up with a shot below the board, they had come out about 1 % larger than calibrated). Merging
+the whole front again this way cut the scale mismatch along its seams by 44 %, but the stitcher
+then placed the photos less regularly (median 17.8 px off the stage's grid, against 10.9 for the
+first merge, and up to 74 px at the corners, where the photos show mostly bed), so the seams
+overall got no better and the published front is still the first merge.
 
 **Each photo is darker in the middle and at the bottom than at the edges.** With the light
 coming from one side and the lens a few centimetres above the board, the lens shades the
@@ -530,8 +536,9 @@ R, G and B as separate pages.
 - A slanted-edge (razor blade) sharpness measurement on the CNC, in lp/mm.
 - Comparing the merged result with Zerene Stacker or Helicon Focus, both commercial.
 - Picking `--z0` for `map` automatically (it is still read off a quick sweep by hand).
-- In `scan2kicad.py`: both sides in one board (the two scans registered on the fingers and
-  through-holes first), footprints at the detected parts, vias, and joining traces into nets.
+- The real nets. Copper pours don't show through black mask, so the traced board has only
+  pieces of nets. A spring-loaded probe on the CNC could find every net that reaches an exposed
+  pad; `probe_plan.py` plans it ([docs/probing.md](docs/probing.md)).
 - `find` measures the outline along four lines through the start point; it could also
   trace the outline and skip grid positions that would show only bed.
 - Approaching every position from the same direction, to cancel backlash.
@@ -539,8 +546,9 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- Merging the sample card's front again with `--reference board` (the published image still
-  has the per-tile scales of the old first-shot alignment).
+- A stitcher that uses the stage's grid as a prior. With the front merged again with
+  `--reference board`, the scales match but openflexure places the photos worse (see the notes),
+  so the published front still has the old per-photo scales.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License

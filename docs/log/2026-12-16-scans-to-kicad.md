@@ -24,27 +24,34 @@ with its own tool and doc, and one more put them together:
   the back 19, 47 and 3,794. 1,210 vias are seen at the same place on both sides, so they go
   through the board, with under 1 % by chance. The via finder is a small network trained on
   1,414 hand-labelled patches, rebuilt byte for byte from those labels.
-- **Parts.** About 830 fitted parts and 370 empty footprints, each with a footprint from
-  KiCad's library. The memory chips get a ball map measured on the card's two empty memory
-  footprints. On hand-checked crops, 86 % of the small parts are found, with 97 % of what is
-  found right.
-- **Copper.** About 14 m of traces on the two sides: 81 % found whole on hand-checked crops,
-  15 % in part. Plus pads and vias, joined into small groups.
-- **One KiCad board** with all of it, both scans as reference images, and a first schematic.
-  Checked against the scans:
-  - pads land on metal (median score 0.92), with no board-wide offset;
+- **Parts.** 895 fitted parts and 484 empty footprints, each with a footprint from KiCad's
+  library (a few built from their measured pads). The memory chips get a ball map measured on
+  the card's two empty memory footprints. On six crops held out from all tuning, 90 % of the
+  fitted parts are found and 90 % of what is found is right. 95 % of the front's designators and
+  90 % of the back's are read right; every label was checked by eye.
+- **Copper.** 12.8 m of traces on the two sides (7.8 m front, 5.0 m back). Of 32 signal traces in
+  hand-checked crops, 78 % are found whole and 13 % in part. Wide power copper shows only as its
+  edges. Plus pads and vias, joined into small groups.
+- **One KiCad board** with all of it, both scans as reference images, and two first schematics
+  (the whole card, 895 symbols, and the GPU's power stage). KiCad's own netlist of each
+  schematic matches the board's nets exactly. Checked against the scans:
+  - pads land on metal (median score 0.958, quartiles 0.90 and 0.99), with no board-wide offset;
   - all 15 polarised capacitors are the right way round;
-  - all 62 parts with a visible pin 1 have pad 1 on it;
-  - the tracks sit on their traces (6 µm).
+  - all 62 parts with a visible pin 1 have pad 1 on it (median 7 µm away);
+  - the tracks sit on their traces (median 13 µm sideways; ridge contrast 12.6 against 2.6 for
+    the same tracks moved aside).
+
+  The files are in
+  [boardscan-images](https://github.com/Cinderella-Man/boardscan-images/tree/main/kicad).
 
 ## What was learnt
 
 **Copper pours don't show through black solder mask.** No tone or colour difference was
-measurable between mask over copper and mask over bare laminate. The planes that carry power
-are invisible, and a trace that goes under a part or into a via is lost. So the outer layers give
-only small pieces of nets: about 50 nets join two or more pads. The power stage's main
-connections went in by hand, inferred from the circuit and labelled as inferred. Its schematic
-then reads as five phase rows. See [kicad.md](../kicad.md).
+measurable between mask over copper and mask over bare laminate. The planes that carry power are
+invisible, and a trace that goes under a part or into a via is lost. So the outer layers give
+only small pieces of nets: 38 nets join two or more pads (25 between fitted parts). The power
+stage's main connections went in by hand, inferred from the circuit and labelled as inferred.
+Its schematic then reads as five phase rows. See [kicad.md](../kicad.md).
 
 **Joining has to be strict, or it invents connections.** Testing a via against a pad's
 bounding box instead of its shape chained 62 balls of a memory chip into one "net". A line seen
@@ -60,6 +67,11 @@ in scale. That made the front's seams worse than the back's and set a floor of a
 on everything measured across photos. Lining each stack up with the shot focused on the board
 fixed the worst seams by 60–95 %. It is now `stack.py`'s default. Resizing the finished
 photos instead only half worked, because the stitcher then placed them less consistently.
+The whole front merged again this way (2 h 18 min on 28 threads) had 44 % less scale mismatch
+along its seams, but the stitcher again placed the photos less regularly: median 17.8 px off the
+stage's grid against 10.9, up to 74 px at the corners, where the photos show mostly bed. So the
+seams overall got no better, and the published front stays. The next step is a stitcher that
+takes the stage's grid as a prior.
 
 **A shifted control must avoid the grid.** Counting vias that match across the two sides by
 chance (shift one side, count again), a shift of 0.7 mm gave far too many chance matches. The
