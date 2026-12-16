@@ -8,7 +8,8 @@ practical question: does every footprint sit on its part, at the right size?
 - Of 1,189 parts, the median pad score is **0.92** (the share of each pad's middle on bare
   metal).
 - There is **no board-wide placement error**: the median best shift is under 0.1 mm on both
-  sides. 42 parts look shifted and 43 fit a smaller package better.
+  sides. 42 parts look shifted, and 43 fit another pad pitch better (most of them a smaller
+  package).
 - Polarity is right on all **15 of 15** checked parts, and pad 1 lands on the read pin 1 on
   all **62 of 62**.
 - The tracks sit on their traces (median offset **6 µm**); 847 of 8,354 show no ridge under
