@@ -125,8 +125,9 @@ match. They are joined directly, since a tight corner puts three ends in one spo
 **Pads.** A pad is a bright blob (L > 42, chroma < 16), at least 0.15 mm wide (after an opening
 of that size) and 0.03 mm² in area. It is at most 8 mm long, not a thin line (aspect over 7 and
 narrower than 0.35 mm), and it fills at least 60 % of its rectangle (a round pad fills 79 %;
-bold silkscreen letters, which survive the opening, fill less). A blob is silkscreen when 40 % or more of it is even (spread over
-3 x 3 px below 2) and less than 3 % of it is a highlight (L > 93). Pieces of one pad are fused
+bold silkscreen letters, which survive the opening, fill less). A blob is silkscreen when 40 % or
+more of it is even (spread over 3 x 3 px below 2) and less than 3 % of it is a highlight
+(L > 93). Pieces of one pad are fused
 with a 0.08 mm closing. The size rules matter: at first, dirty silkscreen outlines up to 40 mm
 long passed the gloss test. Every trace that ended at the silkscreen then reached one of these
 "pads", and whole buses became one net.
@@ -178,20 +179,23 @@ from the image's top-left corner):
 | `zones` | empty: pours are not found (see above) |
 | `ends` | `x_mm, y_mm, kind, group`: track ends that meet no other track. `kind` is `pad` or `via` when one is reached, else `open` (under a part, at a missed piece, or into a via that wasn't found) |
 | `pads` | `id, x_mm, y_mm, w_mm, h_mm, angle_deg, group`: exposed metal (minimum-area rectangle) |
-| `vias` | `id, x_mm, y_mm, d_mm, kind, group, near_pad, near_pad_mm`: `near_pad` is the nearest pad whose edge is within 1 mm |
+| `vias` | `id, x_mm, y_mm, d_mm, kind, group, near_pad, near_pad_mm`. `kind` is `rim` (found here), `both sides` (a dark dot confirmed by the other side) or `hole` (from `find_holes.py`). `near_pad` is the nearest pad whose edge is within 1 mm |
 | `pad_vias` | `pad, x_mm, y_mm, count, vias, max_dist_mm`: the vias in or within 0.3 mm of each pad. A pad stitched to a row of vias goes down into a pour or a plane, the best hint at which pads share one |
 | `groups` | `id, tracks, pads, vias, length_mm` |
+| `via_candidates` | `x_mm, y_mm, d_mm`: dark dots not (yet) confirmed as vias (with `--dots`) |
 | `region_px` | the part of the image that was searched |
 
 `copper_<side>_overlay.jpg` draws every kept group in its own colour over the scan.
-`copper_vias_both.json` lists vias seen on both sides: `front`, `back` (via ids),
-`x_board_mm`, `y_board_mm`, `dist_mm`.
+`copper_vias_both.json` (from `match`) lists the vias seen on both sides in `through_vias`
+(`front`, `back` via ids, `x_board_mm`, `y_board_mm`, `dist_mm`), and in `confirmed` the dark dots
+of each side that the other side confirms (`[x_mm, y_mm, d_mm]`, side millimetres).
 
 ## Results
 
 The board is a GP106 graphics card, 200 x 111 mm.
 
-With `--tall`, `--outline` and `--parts` (session B's part bodies, empty footprints kept):
+With `--tall`, `--outline`, `--parts` (`find_parts.py`'s part bodies, empty footprints kept), `--dots`
+and `--confirmed`:
 
 | | front (component side) | back |
 |---|---|---|
@@ -218,7 +222,8 @@ is speckled, so its tall-part mask is heights over 1.0 mm, opened at 0.5 mm; wit
 
 ### Hand-checked crops
 
-Six crops of 4-4.4 x 2.8-3.2 mm were checked by eye against the scan. In each, every trace run
+Twelve crops of 4-4.4 x 2.8-3.2 mm were checked by eye against the scan, spread over both sides:
+nine with signal traces (or none), and three with wide copper (below). In each, every trace run
 was counted: *found* if at least 70 % of its visible length is covered, *partly* if 20-70 %,
 *missed* below that. A wide trace counts once, whichever of its edges were found. *False* counts
 segments that lie on no trace.
@@ -234,7 +239,7 @@ segments that lie on no trace.
 | B2 | back, a pair from the AC caps down to the fingers | 2 | 0 | 2 | 0 | 1 (a pour's edge) |
 | B3 | back, a via field (no traces) | 0 | - | - | - | 0 |
 | B4 | back, plain mask (no traces) | 0 | - | - | - | 0 |
-| **total, signal traces** | | **32** | **25 (78 %)** | **4 (13 %)** | **3 (9 %)** | **2 things, out of 94 segments** |
+| **total, signal traces** | | **32** | **25 (78 %)** | **4 (13 %)** | **3 (9 %)** | **2, among 94 segments** |
 
 Wide copper is a different story. Three more crops have power traces 0.2-0.6 mm wide and pour
 edges (F5 front, beside an IC in the top left; B5 and B6 back, the VRM side). There each edge is a
@@ -248,9 +253,11 @@ What is lost:
 - the middle of a lane where a fibre lies across it (B1);
 - a faint trace at the edge of a bus (F1);
 - everything in areas packed with pads and silkscreen (F4). There, nothing is far enough from
-  bright print to be searched. An earlier count of the same crops found 58 % because the checking script drew
-only segments with an end inside the crop, so long segments passing through were missed by
-the counter, not by the tool.
+  bright print to be searched.
+
+An earlier count of the first six crops found only 58 %. The checking script drew only segments
+with an end inside the crop, so long segments passing through were missed by the counter, not
+by the tool.
 
 ![check crops: scan on the left, found tracks and vias on the right (F1, F3, B1, B2)](img/copper_checks.jpg)
 
@@ -284,9 +291,8 @@ rims gave four short curved false tracks there.
 - **The power-stage trace from the 0402 pair beside MQ1 to choke L4**: one group of two segments,
   7.1 mm. It isn't joined to the 0402's pad, because the trace vanishes under the silkscreen box
   more than 0.2 mm before the pad.
-- **PCIe lanes on the back (B1):** three of the four found lanes are one group each across the
-  crop. One splits at its 45° bend into two groups, where the bend's two halves stop more than
-  0.05 mm apart.
+- **PCIe lanes on the back (B1):** the four found lanes are one group each across the crop,
+  including their 45° bends.
 
 ### Vias on both sides
 
@@ -311,7 +317,7 @@ With `--holes`, `find_holes.py` adds 454 vias on the front (2474 in all) and 886
 
 ### Per part
 
-`parts` with session B's parts gives, per pin, the vias beside it and the other parts' pins
+`parts` with `find_parts.py`'s parts gives, per pin, the vias beside it and the other parts' pins
 reached by the same track group:
 - front: 515 parts, 2744 pins; 28 pins have a track to another part's pin, and 542 have vias
   within 0.3 mm;
