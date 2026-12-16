@@ -204,7 +204,10 @@ tools/grid_shoot.py shoot --start X Y --dx DX --dy DY --overlap 0.5 --out scans/
   nearer its centre than any other photo's, plus 1 mm. Flat board gets a handful of shots;
   only photos with a tall part in their own part climb all the way. It prints the shots per
   photo and the time, and writes `overview.jpg` and `heights.jpg` (coloured by height) next
-  to the map.
+  to the map. It also fits the board's own focus height over the card (a smooth surface
+  through every block's lowest sharp height; the sample card's front rose 1 mm from one end to
+  the other) and keeps it in the plan, so that `stack.py` can line each photo's stack up with
+  the shot focused on the board right there.
 - **This relies on step 0.** In `map`, and in `shoot` with a plan, the camera moves
   sideways at whatever height the last stack ended on, and goes back down to z0 at the next
   position, right beside the tall parts. `--lens-gap` (from the front of the lens to the
@@ -487,11 +490,26 @@ front is still the first merge. The photos sat further off the stage's grid too 
 against 10.9, up to 74 px), and that turned out to be the photos, not openflexure: placed with
 the grid as a prior (`grid_stitch.py`) they sit just as far off. The board lies about 1 mm
 higher at one end of the card (fitted to the height map), and with one reference height for
-every stack the photos come out about 0.7 % larger at one end than at the other: the X step is
-16 px longer in the top rows than average and 5 px shorter in the bottom ones. The first merge
+every stack the photos come out about 1 % larger where the board is higher, nearer the lens: the
+X step is 15 px shorter than average in the top rows and 12 px longer in the bottom ones. The first merge
 (each stack lined up with its own first shot, which the plan set per photo) shows no such drift,
-nor does the back. Lining each stack up with the shot nearest the board's height at that
-photo, from the height map, would keep both.
+nor does the back.
+
+So `--reference board` now takes, in every photo, the shot nearest the board's height *there*,
+from the plan's board surface (fitted from the map for older plans; `--reference board-global`
+keeps the one height). Merged that way (front v3), the drift is gone (the X step within 4 px from
+row to row, no trend), and the photos sit 5.5 to 5.8 px (median) off the stage's grid, closer than any
+scan before (10.9 for the first merge, 17.8 for v2). The shots are 0.4 mm apart, so a photo's
+reference can still sit up to 0.2 mm off the board, and its scale follows that at 0.85 % per
+mm (fitted from the overlaps, correlation 0.83). `stack.py --board-scale 0.0085` enlarges each
+merge by that much and takes it out: seam slope rms 0.0021 without, 0.0015 with (first merge
+0.0037). The seams, though, are still not better where it counts: points 25 px or more apart
+714 against the first merge's 596, 50 px or more 59 against 43 (`grid_stitch.py`'s placement;
+openflexure's 804 and 89), while the bulk is better (median 4.1 px against 5.1, 10 px or more
+1769 against 2168). Again almost all of the far-apart points are parts about 1.2 mm tall (next
+paragraph), and at ten seam spots drawn at random the two stitches look the same. So the
+published front is still the first merge; v3 is the one with the right geometry (one scale, every
+photo where the stage put it).
 
 **Placing the photos with the stage's grid as a prior** (`grid_stitch.py`) fits the overlaps
 better than openflexure: predicting each pair of photos' measured offset from the solved
@@ -589,9 +607,9 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- Lining each stack up with the shot nearest the board's height at that photo (from the height
-  map), not one height for the whole card: the front merged with one height is ~0.7 % larger
-  at one end (see the notes).
+- Correcting the camera's slight tilt against the board: every scan's overlaps show the same
+  magnification gradient across the frame, and it is the same in all photos, so one fitted
+  warp for all of them should take most of what is left of the seams on flat board.
 - Seams around ~1 mm parts on the front (`heightseams.py --tall 1.0`), checked by eye where the
   big parts' neighbours are moved.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.

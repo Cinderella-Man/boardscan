@@ -80,6 +80,56 @@ def block_xy(c, r, q, blocks, frame, M_inv, scale):
     return np.asarray(c) - M_inv @ p
 
 
+def _poly(u, v, deg):
+    cols = [np.ones_like(u), u, v] + ([u * u, u * v, v * v] if deg >= 2 else [])
+    return np.stack(cols, 1)
+
+
+def board_surface(map_dir, near_dz, deg=2, ratio=1.6, rel=0.35, floor=2.5, border=1):
+    """The board's focus height (dz) over the card as a smooth surface. A board rarely lies
+    level under the camera (the sample card's front rose 1 mm across 99 mm), and lining every
+    stack up with one height then makes the photos larger where the board is higher, about
+    1 % per mm (see stack.py). Every map block's lowest sharp height (as for board_dz) is
+    placed on the bed, and a polynomial of degree `deg` in machine X, Y is fitted to them:
+    blocks more than 1.5 mm from near_dz left out, then those more than 2.5 robust sd off the
+    fit (parts, bed, misses), five times over. -> dict for board_at()."""
+    man = json.load(open(os.path.join(map_dir, "map.json")))
+    offsets = np.array(man["offsets"], float)
+    blocks = man["blocks"]
+    M_inv = np.linalg.inv(np.array(man["px_per_mm"]))
+    frame = Image.open(os.path.join(map_dir, "frames", man["positions"][0]["name"],
+                                    f"dz{offsets[0]:05.2f}.jpg")).size
+    scale = man["image_size"][0] / frame[0]
+    pts = []
+    for pos in man["positions"]:
+        S = np.load(os.path.join(map_dir, "scores", pos["name"] + ".npy"))
+        low = {}
+        for r, q, h, k in find_peaks(S, offsets, ratio, rel, floor):
+            if border <= r < blocks[0] - border and border <= q < blocks[1] - border:
+                low[(r, q)] = min(h, low.get((r, q), np.inf))
+        for (r, q), h in low.items():
+            pts.append((*block_xy((pos["x"], pos["y"]), r, q, blocks, frame, M_inv, scale), h))
+    P = np.array(pts)
+    centre = P[:, :2].mean(0)
+    u, v = (P[:, 0] - centre[0]) / 100, (P[:, 1] - centre[1]) / 100      # 100 mm units
+    near = np.abs(P[:, 2] - near_dz) < 1.5
+    k = near
+    for _ in range(5):
+        c = np.linalg.lstsq(_poly(u[k], v[k], deg), P[k, 2], rcond=None)[0]
+        res = P[:, 2] - _poly(u, v, deg) @ c
+        sd = 1.4826 * float(np.median(np.abs(res[k])))
+        k = near & (np.abs(res) < 2.5 * sd)
+    return dict(deg=deg, centre=centre.round(3).tolist(), coef=c.tolist(), sd_mm=round(sd, 3),
+                blocks=int(k.sum()))
+
+
+def board_at(surface, x, y):
+    """The board's focus height (dz) at machine X, Y, from board_surface()."""
+    u = (np.atleast_1d(np.asarray(x, float)) - surface["centre"][0]) / 100
+    v = (np.atleast_1d(np.asarray(y, float)) - surface["centre"][1]) / 100
+    return _poly(u, v, surface["deg"]) @ np.array(surface["coef"])
+
+
 def colour(t):
     """0..1 -> RGB, blue (low) through cyan, green, yellow to red (high)."""
     stops = np.array([[40, 60, 200], [0, 190, 230], [40, 200, 60], [250, 220, 0], [230, 30, 30]], float)
@@ -315,9 +365,15 @@ def main():
     if empty:
         print(f"{empty} photos had nothing sharp in their part and get the board's heights")
 
+    surface = board_surface(args.map_dir, board, ratio=args.ratio, rel=args.rel, floor=args.floor,
+                            border=args.border)
+    at_tiles = board_at(surface, [t[2] for t in tiles], [t[3] for t in tiles])
+    print(f"board surface: {at_tiles.min():.2f} to {at_tiles.max():.2f} mm across the photos "
+          f"(blocks scatter {surface['sd_mm']:.2f} mm around it)")
     out = args.out or os.path.join(args.map_dir, "plan.json")
     json.dump({"map": os.path.abspath(args.map_dir), "z0": man["z0"], "step": args.step,
-               "margin": args.margin, "board_dz": round(board, 3), "tallest_dz": round(tallest, 3),
+               "margin": args.margin, "board_dz": round(board, 3), "board_surface": surface,
+               "tallest_dz": round(tallest, 3),
                "top_dz": max(max(v) for v in plan_tiles.values()), "lens_gap": args.lens_gap,
                "safe": safe, "grid": {"start": list(args.start), "dx": args.dx, "dy": args.dy,
                                       "overlap": args.overlap},
