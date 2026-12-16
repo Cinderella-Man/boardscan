@@ -711,6 +711,7 @@ SAMPLE_CARD_SEEDS = {
         ("R724", "1206", 37.99, 16.5, 90, "code 000, a 0 ohm link; label below, left of R725"),
         ("R725", "0805", 39.8, 16.45, 90, "empty footprint beside R724 (pads 1.85 mm apart: an 0805 land)"),
         (None, "1206", 140.15, 11.45, 0, "code 000, a 0 ohm link"),
+        ("R543", "0805", 146.25, 17.43, 0, "empty footprint, label below"),
         ("U13", "DFN-8 3x3 P0.5", 38.03, 68.4, 0, "body 3.0 x 3.1 mm, four pins each side at 0.5 mm; pin 1 not marked"),
         ("U7", "DFN-8 3x3 P0.65", 85.45, 16.95, 0, "marking 7303; pin 1 not read"),
         ("D6", "SOT-23", 141.25, 16.75, 90, "one lead up, two down; marking L43"),
@@ -735,6 +736,8 @@ SAMPLE_CARD_SEEDS = {
         (None, "SOT-23", 41.85, 91.15, 270, "marking C8C4; two leads up, one down"),
         (None, "DFN-6 2x2 P0.65", 120.6, 15.1, 90, "marking N386, three pads seen on the right; pin 1 not read"),
         ("R618", "1206", 38.15, 92.1, 0, "code 101; label left of it"),
+        ("Q568", "SOT-23", 144.16, 12.75, 90, "marking 1P, one lead up, two down"),
+        ("Q11", "SOT-23", 92.6, 98.5, 90, "no marking seen, one lead up, two down"),
     ],
 }
 
@@ -1357,7 +1360,8 @@ def markings_from_readings(readings_by_scale, px_full):
 
 # labels that can't be read because they are half under their part (found by eye)
 SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)],
-                           "back": [("Q534", 117.19, 12.68)]}      # between Q534 and Q535, printed above it
+                           "back": [("Q534", 117.19, 12.68),       # between Q534 and Q535, printed above it
+                                    ("Q569", 147.36, 12.75)]}      # beside Q568, one digit apart
 
 # the card's empty GDDR5 footprints, the ball map fitted to their bare balls (0.018 mm RMS)
 SAMPLE_CARD_EMPTY_BGA = {"front": [("M2", 113.074, 20.304, 0), ("M1", 131.358, 20.298, 180)], "back": []}
