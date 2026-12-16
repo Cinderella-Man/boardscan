@@ -260,6 +260,22 @@ python tools/ofs_prep.py scans/card scans/card-ofs
 Its `--stitch_dzi` output opens in [tools/viewer.html](tools/viewer.html) (OpenSeadragon)
 from any HTTP server.
 
+`grid_stitch.py` places the photos instead of openflexure, with the stage's grid as a prior:
+phase correlation in patches of every overlap, then one least-squares solve in which every
+photo is also pulled towards the line through its neighbours on the stage's grid, so a photo
+whose overlaps show little (bed) falls back to where the grid puts it. It writes openflexure's
+`out/OFMTileConfiguration.txt` with links to the same photos, so the next steps run on its
+folder unchanged:
+
+```bash
+tools/grid_stitch.py scans/card-ofs scans/card-grid
+tools/heightseams.py scans/card-grid scans/card-grid/out/card-seams.jpg --map scans/card-map
+```
+
+On the sample card it ties openflexure on the back and fits the front's overlaps better, but
+gives no fewer badly broken seams on the front (see Notes), so the published pictures still use
+openflexure's placement.
+
 openflexure takes each pixel from the nearest photo, and on a board with tall parts that cuts
 some of them (see Notes: neighbouring photos see a tall part up to 0.65 mm apart).
 `heightseams.py` keeps openflexure's positions and chooses each pixel's photo again: every tall
@@ -284,7 +300,11 @@ tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are 
   line the top up; one that isn't flat (a connector, its legs sloping to the board) keeps
   ordinary seams. `--plan` draws the choice, `--save` keeps it for `seam_audit.py --labels`.
 - `seam_audit.py` phase-correlates the two photos at points every 0.4 mm along every seam and
-  maps the offsets: a few px is registration noise, tens of px is a part cut in two.
+  maps the offsets: a few px is registration noise, tens of px is a part cut in two. Audits
+  made before 16 December 2026 are off: OpenCV 4.10's `phaseCorrelate(a, b, window)`
+  multiplies `a` and `b` by the window in place, and the audit passed views into its cached
+  photos, so later points were measured on photos already darkened around earlier ones (the
+  back's points 25 px or more apart: 45 then, 10 now). The window is applied to copies now.
 
 The stitch comes out as tilted as the board was, so square it too, into a new file, and make
 the zoomable tiles from that (openflexure's own tiles are JPEG quality 75; quality 90 shows
@@ -460,10 +480,33 @@ Lining each stack up with the shot focused on the board instead (now the default
 board`) cut the slope of the offset along the four worst seams by 60-95 %. It also gives every
 photo the board's own scale, so the camera calibration holds for the merged photos too (lined
 up with a shot below the board, they had come out about 1 % larger than calibrated). Merging
-the whole front again this way cut the scale mismatch along its seams by 44 %, but the stitcher
-then placed the photos less regularly (median 17.8 px off the stage's grid, against 10.9 for the
-first merge, and up to 74 px at the corners, where the photos show mostly bed), so the seams
-overall got no better and the published front is still the first merge.
+the whole front again this way cut the scale mismatch along its seams by two thirds (slope rms
+0.0037 to 0.0012, audited with the fixed `seam_audit.py`), but the seams overall got no better
+(points 25 px or more apart: 666 against 596; 50 px or more: 95 against 43), and the published
+front is still the first merge. The photos sat further off the stage's grid too (median 17.8 px
+against 10.9, up to 74 px), and that turned out to be the photos, not openflexure: placed with
+the grid as a prior (`grid_stitch.py`) they sit just as far off. The board lies about 1 mm
+higher at one end of the card (fitted to the height map), and with one reference height for
+every stack the photos come out about 0.7 % larger at one end than at the other: the X step is
+16 px longer in the top rows than average and 5 px shorter in the bottom ones. The first merge
+(each stack lined up with its own first shot, which the plan set per photo) shows no such drift,
+nor does the back. Lining each stack up with the shot nearest the board's height at that
+photo, from the height map, would keep both.
+
+**Placing the photos with the stage's grid as a prior** (`grid_stitch.py`) fits the overlaps
+better than openflexure: predicting each pair of photos' measured offset from the solved
+positions, median 2.4 px against 4.4 on the published front's photos, and 4.0 px held out
+(left out of the solve, five folds). The X drive's backlash shows as an offset of every other
+row of the serpentine scan, about 6 px (24 µm). On the back the seams come out the same as with
+openflexure (median 2.9 px, points 25 px or more apart 13 against 10). On the front they don't
+get better where it counts. Almost all seam points 25 px or more apart are parts about 1.2 mm
+tall cut by a seam: the offset runs along the line between the two photos' centres, as
+stacking's enlargement predicts, by about 1 % of that distance per mm of height. Placing the
+board exactly leaves those parts their full 30 px, where openflexure's placement settles a few
+px towards them (seam points 3 to 8 px apart the other way along that line: 1532 against 910),
+so it shows fewer of them. With `heightseams.py --tall 1.0` instead of 2.5, so that the seams go
+around ~1 mm parts too, the published front's points 25 px or more apart drop from 596 to 474
+(audited on the photo choice; big parts' moved photos not included).
 
 **Each photo is darker in the middle and at the bottom than at the edges.** With the light
 coming from one side and the lens a few centimetres above the board, the lens shades the
@@ -546,9 +589,11 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- A stitcher that uses the stage's grid as a prior. With the front merged again with
-  `--reference board`, the scales match but openflexure places the photos worse (see the notes),
-  so the published front still has the old per-photo scales.
+- Lining each stack up with the shot nearest the board's height at that photo (from the height
+  map), not one height for the whole card: the front merged with one height is ~0.7 % larger
+  at one end (see the notes).
+- Seams around ~1 mm parts on the front (`heightseams.py --tall 1.0`), checked by eye where the
+  big parts' neighbours are moved.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License

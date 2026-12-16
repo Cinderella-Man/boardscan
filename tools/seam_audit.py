@@ -59,7 +59,10 @@ def main():
         A, B = view(a, y, x), view(b, y, x)
         if A is None or B is None:
             continue
-        (dx, dy), r = cv2.phaseCorrelate(A, B, win)
+        # window applied here, not passed: OpenCV 4.10's phaseCorrelate(A, B, window) multiplies
+        # A and B by the window in place, and A, B are views into the cached photos, so every
+        # later seam point nearby was measured on photos already darkened towards their edges
+        (dx, dy), r = cv2.phaseCorrelate(A * win, B * win)
         out.append(dict(x=x * Q, y=y * Q, a=tiles.names[a], b=tiles.names[b],
                         shift=round(float(math.hypot(dx, dy) * Q), 1), dx=round(float(dx * Q), 1),
                         dy=round(float(dy * Q), 1), peak=round(float(r), 2),
