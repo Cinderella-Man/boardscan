@@ -905,7 +905,7 @@ MARKED_PACKAGES = ("SOT-23", "SOT-23-5", "SOT-23-6", "SOT-363")
 RESISTOR_CODE = r"^(\d{3}|\d{2}R\d|\d?R\d{1,3}|R\d{3})$"     # 101, 2R2, 1R0, R005
 
 
-def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_score=0.5, codes=None):
+def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_score=0.45, codes=None):
     """Small parts found by their marking: a code the OCR read is printed only on a fitted
     part. A resistor's value code (2R2, 101, R005) is tried as a chip resistor (0603 to 2512,
     lying either way); another code, if it is one of `codes` (a regex of the codes seen on the
