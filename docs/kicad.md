@@ -34,8 +34,8 @@ schematic has the board's connectivity without a single wire. It is a starting p
 hand, not a readable diagram. `--region` cuts out one section and `--side` one side. A net that
 reaches only one pin on the sheet (a trace that goes out of sight) gets no label, unless
 `--all-labels`; empty footprints and plain holes are left out unless `--dnp`. On the sample
-card the whole-card schematic (948 symbols) gives, through KiCad's own netlist export, exactly
-the board's 71 nets that join two or more fitted pins.
+card the whole-card schematic (895 symbols) gives, through KiCad's own netlist export, exactly
+the board's 25 nets that join two or more fitted pins.
 
 ## Running it
 
@@ -72,9 +72,10 @@ tools/board2sch.py card.kicad_pcb power.kicad_sch --region 15 8 85 95 --paper A2
   whose pads are hidden under it, gets two terminals at the ends of its long side, marked as
   approximate.
 
-On the sample card, 1,252 parts were placed this way on the two sides (936 fitted, 316 empty
-footprints). The library pads land a median 0.06 mm from the pads measured in the scan (90th
-percentile 0.31 mm).
+On the sample card, 1,379 parts were placed this way on the two sides (895 fitted, 484 empty
+footprints). Checked against the scans with [board_check.py](board_check.md), the pads land on
+metal with a median score of 0.958 (quartiles 0.90 and 0.99), all 15 polarised capacitors are
+the right way round, and all 62 parts with a visible pin 1 have pad 1 on it.
 
 ## What the copper can and can't tell
 
@@ -85,19 +86,22 @@ copper tool finds those, the pads and the vias, but:
   between mask over copper and mask over bare laminate. The planes that carry power (12 V,
   ground, the GPU core supply, each phase's switch node) are invisible.
 - **Traces end where they go out of sight**: under a part, or into a via towards an inner layer.
-  Of the front's 6,992 trace ends, 6,236 end at neither a pad nor a via.
+  Of the front's 3,870 free trace ends, 3,480 end at neither a pad nor a via.
 
-So the nets the outer layers give are small pieces. With both sides' parts, copper (10,660
-tracks) and vias (6,889), 90 nets join two or more pads (71 of them between fitted parts).
+So the nets the outer layers give are small pieces. With both sides' parts, copper (10,852
+track segments, 7.8 m on the front and 5.0 m on the back) and vias (5,430 from the registration
+and 1,473 more that only the copper tool saw), 38 nets join two or more pads (25 of them between
+fitted parts).
 
 Joining has to be strict, or it makes up connections. Testing against a pad's bounding box
 instead of its shape let the vias between a memory chip's balls chain 62 balls into one "net";
 tracks running under a part joined its two pads. The report (`--report`) lists the joins that
 are almost always wrong, to look at first: a two-pad part with both pads on one net, and a
-transistor whose gate shares a net with another pin. On the sample card 8 are left, among them
-five power MOSFETs whose gate traces pass right by their drain pads. Real connectivity needs either probing, with a meter or a spring-loaded probe on
-the CNC (see [research/pcb-reverse-engineering.md](research/pcb-reverse-engineering.md)), or
-the inner layers.
+transistor whose gate shares a net with another pin. On the sample card three are left, all
+small two-pad resistors. Real connectivity needs either probing, with a meter or a
+spring-loaded probe on the CNC (see [probing.md](probing.md) and
+[research/pcb-reverse-engineering.md](research/pcb-reverse-engineering.md)), or the inner
+layers.
 
 ## Inferred connections (`--links`)
 
