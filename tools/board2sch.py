@@ -121,12 +121,18 @@ def main():
     p.add_argument("--paper", default="A0", choices=sorted(PAPERS))
     p.add_argument("--all-pins", action="store_true", help="also draw pins with no net on boxes")
     p.add_argument("--dnp", action="store_true", help="also draw empty footprints (DNP) and plain holes")
+    p.add_argument("--side", choices=["front", "back", "both"], default="both",
+                   help="only the parts on this side of the board")
+    p.add_argument("--all-labels", action="store_true",
+                   help="also label nets that reach only one pin on the sheet (a trace that goes out of sight)")
     args = p.parse_args()
 
     board = pcbnew.LoadBoard(args.board)
     fps = []
     for fp in board.GetFootprints():
         if not args.dnp and (fp.IsDNP() or fp.GetFPIDAsString().startswith("boardscan:Hole")):
+            continue
+        if args.side != "both" and (fp.GetLayer() == pcbnew.B_Cu) != (args.side == "back"):
             continue
         x, y = fp.GetPosition().x / MM - ORIGIN_MM[0], fp.GetPosition().y / MM - ORIGIN_MM[1]
         if args.region and not (args.region[0] <= x <= args.region[2] and args.region[1] <= y <= args.region[3]):
@@ -138,6 +144,15 @@ def main():
     if not fps:
         raise SystemExit("no footprints in the region")
 
+    # a net that reaches only one pin on this sheet says nothing here: no label, unless asked
+    reach = defaultdict(int)
+    for _, _, _, pads in fps:
+        for net in pads.values():                    # pins, not parts: a net can join two pins of one part
+            if net:
+                reach[net] += 1
+    for k, (fp, x, y, pads) in enumerate(fps):
+        fps[k] = (fp, x, y, {n: (v if (not v or args.all_labels or reach[v] >= 2 or "(inferred)" in v) else None)
+                             for n, v in pads.items()})
     xs = [x for _, x, _, _ in fps]
     ys = [y for _, _, y, _ in fps]
     bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
@@ -166,7 +181,7 @@ def main():
                 lib[name] = two_pin_symbol(name, kind)
             sym_name = name
         else:
-            numbers = sorted((n for n, v in pads.items() if v or args.all_pins),
+            numbers = sorted((n for n, v in pads.items() if v is None or v or args.all_pins),
                              key=lambda s: (len(s), s)) or sorted(pads)[:1]
             sym_name = f"Box_{ref}"
             lib[sym_name] = box_symbol(sym_name, numbers)
@@ -199,6 +214,8 @@ def main():
         for num, (px, py) in where.items():
             sx, sy = tx + px, ty - py                  # symbol y is up, the sheet's is down
             net = nets.get(num, "")
+            if net is None:
+                continue                               # copper that leaves the sheet: neither label nor flag
             if net:
                 right = px > 0 or (px == 0 and py < 0)
                 labels.append(f'  (label {q(net)} (at {sx:.3f} {sy:.3f} {0 if right else 180}) '

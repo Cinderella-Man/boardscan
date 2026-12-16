@@ -25,7 +25,11 @@ back maps onto the front), [parts.md](parts.md) (parts, footprints and designato
 **A schematic** (`board2sch.py`): every footprint as a symbol, placed where it sits on the board,
 and every connected pin labelled with its net. KiCad joins pins with the same label, so the
 schematic has the board's connectivity without a single wire. It is a starting point to tidy by
-hand, not a readable diagram. `--region` cuts out one section.
+hand, not a readable diagram. `--region` cuts out one section and `--side` one side. A net that
+reaches only one pin on the sheet (a trace that goes out of sight) gets no label, unless
+`--all-labels`; empty footprints and plain holes are left out unless `--dnp`. On the sample
+card the whole-card schematic (936 symbols) gives, through KiCad's own netlist export, exactly
+the board's 194 nets that join two or more fitted pins.
 
 ## Running it
 
@@ -62,8 +66,9 @@ tools/board2sch.py card.kicad_pcb power.kicad_sch --region 15 8 85 95 --paper A2
   whose pads are hidden under it, gets two terminals at the ends of its long side, marked as
   approximate.
 
-On the front of the sample card, 517 parts were placed this way. The library pads land a median
-0.06 mm from the pads measured in the scan (90th percentile 0.29 mm).
+On the sample card, 1,252 parts were placed this way on the two sides (936 fitted, 316 empty
+footprints). The library pads land a median 0.06 mm from the pads measured in the scan (90th
+percentile 0.31 mm).
 
 ## What the copper can and can't tell
 
@@ -76,9 +81,9 @@ copper tool finds those, the pads and the vias, but:
 - **Traces end where they go out of sight**: under a part, or into a via towards an inner layer.
   Of the front's 6,992 trace ends, 6,236 end at neither a pad nor a via.
 
-So the nets the outer layers give are small pieces. With the front's parts and both sides'
-copper and vias (4,564), 125 nets join two or more pads; the copper tool's own grouping finds a
-similar number. Real connectivity needs either probing, with a meter or a spring-loaded probe on
+So the nets the outer layers give are small pieces. With both sides' parts, copper (10,660
+tracks) and vias (4,564), 235 nets join two or more pads; the copper tool's own grouping finds a
+similar number (128 on the front, 76 on the back). Real connectivity needs either probing, with a meter or a spring-loaded probe on
 the CNC (see [research/pcb-reverse-engineering.md](research/pcb-reverse-engineering.md)), or
 the inner layers.
 
