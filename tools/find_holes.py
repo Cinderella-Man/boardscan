@@ -249,6 +249,12 @@ def refine_round(scan, kind, cx, cy, r0):
     for it in range(2):
         if kind == "ring":       # outer edge of the copper: the last place it ends, going out
             xs, ys = ray_edges(copper_score(lab), lx, ly, 0.55 * r0, 1.35 * r0, outward_last=True)
+        elif kind == "edge":     # any outline near r0: the colour just inside against just outside
+            sc, contrast = two_level_score(lab, lx, ly, (0.75 * r0, 0.92 * r0), (1.1 * r0, 1.35 * r0))
+            if sc is None or contrast < 8:
+                return None
+            res["contrast"] = round(contrast, 1)
+            xs, ys = ray_edges(1 - sc, lx, ly, 0.6 * r0, 1.4 * r0, outward_last=False)
         else:                    # a hole or a joint: where its colour first ends, going out
             sc, contrast = two_level_score(lab, lx, ly, (0.3 * r0, 0.7 * r0), (1.15 * r0, 1.4 * r0))
             if sc is None:
