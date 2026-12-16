@@ -27,6 +27,7 @@ what you need and how to run a scan; these go deeper.
 ## Log
 
 - [log/2026-12-15-image-quality.md](log/2026-12-15-image-quality.md): a night of image-quality work on the back-side scan (brightness steps, overlap, focus-stack, dust, colour, sharpening), with measurements.
+- [log/2026-12-16-scans-to-kicad.md](log/2026-12-16-scans-to-kicad.md): a night of turning the two scans into a KiCad board: what came out, what was learnt, and what it would take to get the real nets.
 
 ## Pictures
 
