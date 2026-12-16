@@ -64,7 +64,14 @@ another pitch fits better by 0.1 or more, and differs by 20 % or more, the part 
   along its pad axis (pad 1 on the left) and correlated with the median of the others. A
   footprint the wrong way round correlates better when turned half round.
 
-ICs' pin-1 marks aren't checked yet.
+- Pin 1: `find_parts.py` records where pin 1 is for the parts whose orientation it read: a
+  package's dot or dimple, a silkscreen triangle, or the marking's reading direction (for the
+  ICs, read by eye). With `--parts`, the board's pad 1 of the same part (matched by designator,
+  else the nearest footprint) must land there, within a quarter of the part's longer side and
+  at least 0.3 mm. This catches turns and mirrors lost on the way into the board, the back's
+  in particular. An independent reader of the package marks was tried and didn't work: on
+  these packages the dimples are faint, and text and logo circles look more like a mark than
+  they do.
 
 **Tracks.** Each track is cut into pieces of at most 1 mm and sampled every 0.05 mm. At each
 point, the lightness of the track's middle half is compared with the mask just beside it
@@ -95,6 +102,16 @@ Suspects: 42 parts with `pads_on_mask` (37 front, 5 back), 42 `shifted` (12 fron
 footprints that fit far better at 0.6–0.7 × the pitch, so the parts are probably 0402.
 
 ![The 40 parts that fit worst, pad outlines in green; magenta: the suggested shift](img/board_check_worst.jpg)
+
+**Pin 1**: 62 parts checked (19 SOT-23, 15 PDFN MOSFETs, 8 memory BGAs, the QFN, DFN and SOIC
+ICs, both connectors, the crystal). The median distance from pad 1 to the read pin 1 is
+0.007 mm, and all 62 are within tolerance.
+
+The largest is **J10** at 2.1 mm, and looking at it shows a real problem with its footprint.
+Seen from below, the six joints form a 4.2 × 4.2 mm grid, in rows at back y 21.1 and 25.3 mm.
+The footprint (Molex 5569 *horizontal*) has its columns right (35.35, 39.56, 43.76 mm), but
+its rows are 5.5 mm apart: pad 1's row is 2.2 mm off and pads 4–6 sit 3.5 mm off, on the
+connector's plastic pegs. A 4.2 mm row pitch fits a vertical Mini-Fit Jr (5566) footprint.
 
 **Polarity**: all 10 radial electrolytics have their stripe within 4–55° of pad 2's
 direction (stripe contrast 24–50). All 5 tantalums match the others as placed (correlation
