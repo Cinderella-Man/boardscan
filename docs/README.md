@@ -9,6 +9,7 @@ what you need and how to run a scan; these go deeper.
 
 ## From scans to a board model
 
+- [board_check.md](board_check.md): the traced KiCad board checked against the scans, part by part (`board_check.py`).
 - [kicad.md](kicad.md): from the scans to one KiCad board and a first schematic (`board2kicad.py`, `board2sch.py`), with what the copper can and can't tell, and inferred connections.
 
 - [registration.md](registration.md): the board outline, holes and vias on each side, and how the back maps onto the front (`register_sides.py`, `find_holes.py`).
