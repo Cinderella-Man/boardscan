@@ -630,10 +630,9 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- Seams that go around every part taller than ~1 mm: what is left of the far-apart seam points
-  on the front is that, under any placement, merge or warp tried so far.
-- Seams around ~1 mm parts on the front (`heightseams.py --tall 1.0`), checked by eye where the
-  big parts' neighbours are moved.
+- Seams that go around every part taller than ~1 mm on the front (`heightseams.py --tall 1.0`),
+  checked by eye where the big parts' neighbours are moved: what is left of the far-apart seam
+  points on the front is those parts, under any placement, merge or warp tried so far.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
 
 ## License
