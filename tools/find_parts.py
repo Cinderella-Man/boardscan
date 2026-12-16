@@ -2,30 +2,33 @@
 """Find the parts on one scanned side of a board: where each one is, how big, which package,
 which KiCad footprint and which printed designator.
 
-  find_parts.py SIDE_IMAGE OUT.json [--side front|back] [--px-per-mm 252.2] [--ocr OCR.json]
-                [--region x0,y0,x1,y1 (mm)] [--debug DEBUG.jpg]
+  find_parts.py SCAN OUT.json --side front|back [--px-per-mm 252.2] [--work DIR]
+                [--other-half OTHER_SIDE_half.npy] [--model-cache MODEL.pkl]
+                [--sides sides.json] [--front-parts parts_front.json] [--workers 8]
 
-Works on the squared, stitched scan of one side (square.py's output) at half size, which is
-about 126 px per mm at the sample card's 252.2 px per mm: plenty for an 0402 part (1.0 x 0.5 mm,
-126 x 63 px there), and four times less to read than full size.
+SCAN is the squared, stitched scan of one side at full size (square.py's output). Everything is
+done on it at half size (126 px per mm on the sample card: an 0402 part is 126 x 63 px), which is
+read once and kept in DIR as <side>_half.npy, with the OCR's readings (<side>_ocr_*.json) and the
+ids of earlier runs (ids_<side>.json), so a second run takes about a minute.
 
-How parts are found:
-- **Solder.** Every soldered part ends in metal: the tinned end caps of a resistor or a
-  capacitor, an IC's leads, the solder fillets around them. On black solder mask the solder is
-  the bright, colourless thing in the picture. So is the silkscreen; it is told apart by its
-  shape, long straight lines at most about 0.4 mm wide (two frames side by side merge into one
-  line), and by the OCR's text boxes.
-- **Two-terminal parts** (resistors, capacitors, inductors, diodes) are two solder blobs of the
-  same size facing each other across a gap. Whether there is a part between them, or only the
-  two pads of a footprint left empty, is decided from the gap: a part's end caps are as wide as
-  its body and narrower along it than an empty pad, and the body bridges the gap edge to edge.
-- **Bodies.** IC, MOSFET and choke bodies are matte dark grey, lighter than the glossy black
-  mask, and rectangular; leads around them give the package.
-- **Round capacitors** are bright brushed-aluminium discs.
-- Heights, where known, help separate a part from the board around it.
+How parts are found (docs/parts.md has the numbers):
+- Designators: RapidOCR at 1/2, 1/4 and 1/8 of full size, readings at one spot voting; light
+  print on dark mask, 1.1 to 3 mm tall.
+- Repeated big parts (power MOSFETs, chokes, GDDR5 memory, tantalums): template matching of one
+  measured example of the sample card (SAMPLE_CARD_REPEATED, SAMPLE_CARD_TEMPLATES).
+- Round capacitors: the aluminium top, then the silkscreen ring around it.
+- One-of-a-kind parts: placed by eye (SAMPLE_CARD_SEEDS) and fitted to the solder.
+- Small transistors and chip resistors: by the code printed on them (K72, 2R2 ...).
+- Two-terminal chips and empty two-pad footprints: rectangles from solder blobs and whole
+  components, scored by a classifier trained on hand labels (parts_labels.json, next to this
+  file). The first run trains it (seconds; it needs both sides' half-size pictures, as the labels
+  are on both: --other-half) and keeps it in --model-cache, outside git.
+- The PCIe edge: the library footprint aligned on the gold fingers.
 
-Each part gets the package that its measured size matches best, a KiCad footprint chosen by
-footprints.py from the measured body and pads, and the designator printed nearest to it.
+Solder vs silkscreen: both are bright and colourless; silkscreen is whiter and drawn in long thin
+lines. Each part gets a footprint from footprints.py and the nearest label whose prefix suits it.
+With --sides (the side registration: holes and the back-to-front transform), through-hole joints
+are not taken for chips; --front-parts lets the back see the front's through-hole pads.
 """
 import argparse, json, math, os, re, sys
 
@@ -940,3 +943,533 @@ def marked_parts(img, markings, px_mm, taken, packages=MARKED_PACKAGES, min_scor
                          + ("" if resistor else "; pin 1 not read"))
             out.append(q)
     return out
+
+
+# ---------------------------------------------------------------- the classifier
+
+LABELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parts_labels.json")
+
+
+def label_features(labels, half_images, px_mm):
+    """Features of the hand-labelled rectangles (parts_labels.json), each computed on the
+    same crop of the side it was labelled on. half_images: side -> half-size RGB array."""
+    X, y = [], []
+    for R in labels["regions"]:
+        img = half_images[R["side"]]
+        x0, y0, x1, y1 = [int(v * px_mm) for v in R["region_mm"]]
+        rgb = np.ascontiguousarray(img[y0:y1, x0:x1])
+        L, chroma = lab_planes(rgb)
+        metal, _ = metal_mask(rgb, px_mm, L=L, chroma=chroma)
+        for lb in R["labels"]:
+            b = [lb["box_mm"][0] * px_mm - x0, lb["box_mm"][1] * px_mm - y0,
+                 lb["box_mm"][2] * px_mm - x0, lb["box_mm"][3] * px_mm - y0, lb["axis"]]
+            X.append(box_features(rgb, L, chroma, metal, b, px_mm))
+            y.append(lb["cls"])
+    return np.array(X), np.array(y)
+
+
+def train_classifier(half_images, px_mm, labels_path=LABELS, check=True):
+    """Gradient boosting on the hand labels, deterministic (fixed seed). With `check`, prints
+    5-fold cross-validated precision and recall per class first."""
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    labels = json.load(open(labels_path))
+    X, y = label_features(labels, half_images, px_mm)
+    make = lambda: HistGradientBoostingClassifier(max_iter=250, learning_rate=0.08, max_leaf_nodes=15,
+                                                   class_weight="balanced", random_state=0)
+    if check:
+        from sklearn.model_selection import StratifiedKFold, cross_val_predict
+        pred = cross_val_predict(make(), X, y, cv=StratifiedKFold(5, shuffle=True, random_state=0))
+        for c in sorted(set(y)):
+            tp = ((pred == c) & (y == c)).sum()
+            print(f"  class {c}: {int((y == c).sum())} labels, cross-validated precision "
+                  f"{tp / max((pred == c).sum(), 1):.2f}, recall {tp / (y == c).sum():.2f}", flush=True)
+    clf = make()
+    clf.fit(X, y)
+    return clf
+
+
+def load_or_train(cache, half_images, px_mm, labels_path=LABELS):
+    """The classifier from `cache` if it is newer than the labels, else trained and saved there.
+    The cache is a pickle made by this program on this machine: keep it out of git."""
+    import pickle
+    if cache and os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(labels_path):
+        return pickle.load(open(cache, "rb"))
+    clf = train_classifier(half_images, px_mm, labels_path)
+    if cache:
+        with open(cache, "wb") as f:
+            pickle.dump(clf, f)
+    return clf
+
+
+# ---------------------------------------------------------------- reading the silkscreen
+
+PREFIXES = sorted("C R L Q U D J M Y T F FB FR RS PS TP SW CN LED X MQ LB".split(), key=len, reverse=True)
+TOKEN = re.compile(r"(MQ|RS|FB|FR|LB|PS|TP|SW|CN|C|R|L|Q|U|D|J|M|Y|T|F|X)([0-9OIL]{1,4})(?![0-9])")
+
+
+def designator(raw):
+    """One OCR word -> a reference designator or None: a known prefix, then a number ('RSI1'
+    -> 'RS11': O and I, L read as 0 and 1 in the number); a trailing letter is dropped."""
+    t = raw.replace(" ", "")
+    if not t.isascii() or not t.isalnum():
+        return None
+    t = t.upper()
+    for p in PREFIXES:
+        if t.startswith(p) and len(t) > len(p):
+            rest = t[len(p):]
+            if len(rest) > 1 and rest[-1].isalpha():
+                rest = rest[:-1]
+            if not any(c.isdigit() for c in rest):
+                continue
+            num = rest.translate(str.maketrans("OIL", "011"))
+            if num.isdigit() and num[0] != "0" and len(num) <= 4:
+                return p + num
+    return None
+
+
+def designators(raw):
+    """All designators in one reading: 'Q568 Q569' and 'D514D513' hold two; a word of 0 and
+    two or three digits is a Q read as 0 ('0545' -> 'Q545'). Returns [(designator, guessed)]."""
+    out = []
+    for w in raw.upper().replace("号", "").split():
+        if re.fullmatch(r"0[1-9][0-9]{1,2}", w) and len(set(w[1:])) > 1:
+            out.append(("Q" + w[1:], True))
+            continue
+        d = designator(w)
+        if d:
+            out.append((d, False))
+            continue
+        toks = [m.group(0) for m in TOKEN.finditer(w)]
+        if len(toks) >= 2 and "".join(toks) == w:          # 'D514D513', not 'PG2Y37'
+            out += [(d, False) for d in map(designator, toks) if d]
+    return out
+
+
+def _ocr_init():
+    global _ENGINE
+    import logging
+    logging.disable(logging.WARNING)
+    from rapidocr import RapidOCR
+    _ENGINE = RapidOCR()
+
+
+def _ocr_tile(args):
+    t, x0, y0, f = args
+    out = []
+    tw = t.shape[1]
+    for rot in (0, 1):
+        r = _ENGINE(np.ascontiguousarray(np.rot90(t, rot)[:, :, ::-1]))
+        for box, txt, sc in zip(r.boxes if r.boxes is not None else [], r.txts or [], r.scores or []):
+            b = np.array(box, float)
+            if rot:
+                b = np.stack([tw - 1 - b[:, 1], b[:, 0]], axis=1)
+            out.append(dict(t=txt, sc=round(float(sc), 3), box=((b + [x0, y0]) * f).round(1).tolist()))
+    return out
+
+
+def read_text(half, factor, tile=2000, overlap=300, workers=4):
+    """Every reading RapidOCR makes on the side shrunk to 1/factor of full size (half = the
+    half-size picture), each tile also turned 90 degrees. Boxes in full-size pixels."""
+    from multiprocessing import Pool
+    k = factor // 2
+    H, W = half.shape[:2]
+    jobs = []
+    for y in range(0, max(H // k - overlap, 1), tile - overlap):
+        for x in range(0, max(W // k - overlap, 1), tile - overlap):
+            t = np.ascontiguousarray(half[y * k:(y + tile) * k, x * k:(x + tile) * k])
+            if k > 1:
+                t = cv2.resize(t, (t.shape[1] // k, t.shape[0] // k), interpolation=cv2.INTER_AREA)
+            jobs.append((t, x, y, factor))
+    out = []
+    with Pool(workers, initializer=_ocr_init) as pool:
+        for r in pool.imap_unordered(_ocr_tile, jobs):
+            out += r
+    return out
+
+
+def labels_from_readings(readings_by_scale, half, px_full, min_score=0.6):
+    """Designator labels from the readings of all scales: the same text at one spot from
+    several scales votes; kept if it is silkscreen (light print on dark, the light part bright)
+    and 1.1 to 3 mm tall (part markings are smaller, embossed markings bigger); the same
+    label read twice nearby, or a fragment of a longer one, counted once."""
+    hits = []
+    for s, R in readings_by_scale.items():
+        per = []
+        for r in R:
+            if r["sc"] < min_score:
+                continue
+            b = np.array(r["box"])
+            w, h = np.ptp(b[:, 0]), np.ptp(b[:, 1])
+            ds = designators(r["t"])
+            for k, (d, guessed) in enumerate(ds):
+                f = (k + 0.5) / len(ds)
+                cx, cy = (b[:, 0].min() + f * w, b[:, 1].mean()) if w >= h else (b[:, 0].mean(), b[:, 1].min() + f * h)
+                per.append((d, r["sc"] * (0.9 if guessed else 1), cx, cy, 90 if h > w else 0, min(w, h), b if len(ds) == 1 else None))
+        per.sort(key=lambda t: (-min(len(t[0]), 4), -t[1]))
+        kept = []
+        for p in per:
+            if all(math.hypot(p[2] - q[2], p[3] - q[3]) > 0.8 * px_full for q in kept):
+                kept.append(p)
+        hits += [(p, s) for p in kept]
+    clusters = []
+    for p, s in sorted(hits, key=lambda t: -t[0][1]):
+        for c in clusters:
+            if math.hypot(c["x"] - p[2], c["y"] - p[3]) < 0.8 * px_full:
+                c["hits"].append((p, s))
+                break
+        else:
+            clusters.append(dict(x=p[2], y=p[3], hits=[(p, s)]))
+    out = []
+    from collections import Counter
+    for c in clusters:
+        votes = Counter(p[0] for p, s in c["hits"])
+        best = max(votes, key=lambda t: (votes[t], len(t), max(p[1] for p, s in c["hits"] if p[0] == t)))
+        hs = [p for p, s in c["hits"] if p[0] == best]
+        box = next((p[6] for p in hs if p[6] is not None), None)
+        hpx = float(np.mean([p[5] for p in hs]))
+        if box is None:
+            cx, cy = float(np.mean([p[2] for p in hs])), float(np.mean([p[3] for p in hs]))
+            box = np.array([[cx - hpx, cy - hpx / 2], [cx + hpx, cy + hpx / 2]])
+        # silkscreen test, on the half-size picture
+        b2 = box / 2
+        x0, y0 = np.floor(b2.min(0)).astype(int)
+        x1, y1 = np.ceil(b2.max(0)).astype(int)
+        roi = cv2.cvtColor(np.ascontiguousarray(half[max(y0, 0):y1, max(x0, 0):x1]), cv2.COLOR_RGB2GRAY)
+        if roi.size < 30:
+            continue
+        t, _ = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        light = roi > t
+        frac, lum = light.mean(), (roi[light].mean() if light.any() else 0)
+        if not (frac < 0.5 and lum >= 80 and 1.1 <= hpx / px_full <= 3.0):
+            continue
+        out.append(dict(text=best, votes=votes[best], x_mm=float(np.mean([p[2] for p in hs])) / px_full,
+                        y_mm=float(np.mean([p[3] for p in hs])) / px_full, box_mm=(box / px_full).round(3).tolist()))
+    out.sort(key=lambda d: (-d["votes"], -len(d["text"])))
+    keep = []
+    for d in out:
+        if not any((d["text"] == k["text"] and math.hypot(d["x_mm"] - k["x_mm"], d["y_mm"] - k["y_mm"]) < 4)
+                   or (k["text"].startswith(d["text"]) and math.hypot(d["x_mm"] - k["x_mm"], d["y_mm"] - k["y_mm"]) < 1.6)
+                   for k in keep):
+            keep.append(d)
+    return keep
+
+
+def markings_from_readings(readings_by_scale, px_full):
+    """Part markings: readings that are not designators, or look like one but are smaller
+    than silkscreen (a K72 on a SOT-23), at most 1.6 mm tall; readings within 1.5 mm merged."""
+    R = []
+    for s, rs in readings_by_scale.items():
+        for r in rs:
+            if r["sc"] < 0.7:
+                continue
+            b = np.array(r["box"])
+            w, h = np.ptp(b[:, 0]), np.ptp(b[:, 1])
+            t = r["t"].strip().replace("号", "")
+            hmm = min(w, h) / px_full
+            if len(t) < 2 or (designators(t) and hmm >= 1.1) or hmm > 1.6:
+                continue
+            R.append((b[:, 0].mean() / px_full, b[:, 1].mean() / px_full, t, hmm, r["sc"], bool(h > w)))
+    cl = []
+    for x, y, t, hh, sc, vert in sorted(R, key=lambda r: (-len(r[2]), -r[4])):
+        for c in cl:
+            if math.hypot(c["x_mm"] - x, c["y_mm"] - y) < 1.5:
+                c["texts"].append(t)
+                break
+        else:
+            cl.append(dict(x_mm=round(x, 3), y_mm=round(y, 3), texts=[t], height_mm=round(hh, 2), vertical=vert))
+    for c in cl:
+        c["text"] = max(set(c["texts"]), key=lambda t: (c["texts"].count(t), len(t)))
+        del c["texts"]
+    return cl
+
+
+# ---------------------------------------------------------------- one side, start to end
+
+# labels that can't be read because they are half under their part (found by eye)
+SAMPLE_CARD_HAND_LABELS = {"front": [("L24", 63.73, 80.81), ("L6", 63.195, 39.19)], "back": []}
+
+# the card's empty GDDR5 footprints, the ball map fitted to their bare balls (0.018 mm RMS)
+SAMPLE_CARD_EMPTY_BGA = {"front": [("M2", 113.074, 20.304, 0), ("M1", 131.358, 20.298, 180)], "back": []}
+
+KIND_OF_PACKAGE = {"GPU BGA": "U", "inductor 5x5": "L", "crystal 5032 4-pad": "Y",
+                   "Mini-Fit Jr 2x03 horizontal": "J", "JST PH 1x04 vertical": "J"}
+
+
+def pcie_edge(half, px_mm, fp_id="Connector_PCBEdge:BUS_PCIexpress_x16"):
+    """The card-edge connector: the gold fingers along the bottom of the side (yellow, bright)
+    found column by column, and the library footprint's F.Cu pads slid along x to match them.
+    Returns (part, note) or (None, reason)."""
+    import footprints as F
+    H, W = half.shape[:2]
+    y0 = int(H * 0.8)
+    lab = cv2.cvtColor(np.ascontiguousarray(half[y0:]), cv2.COLOR_RGB2LAB).astype(np.float32)
+    gold = (lab[..., 2] - 128 > 25) & (lab[..., 0] > 90)
+    frac = gold.mean(1)                     # the fingers fill about 40 % of the width
+    rows = np.nonzero(frac > 0.5 * frac.max())[0] if frac.max() > 0.15 else np.array([], int)
+    if len(rows) < 3:
+        return None, "no row of gold fingers"
+    band = gold[rows.min():rows.max() + 1].mean(0) > 0.5
+    xs, i = [], 0
+    while i < len(band):
+        if band[i]:
+            j = i
+            while j < len(band) and band[j]:
+                j += 1
+            if 0.3 < (j - i) / px_mm < 1.0:        # a finger, not the bare yellow board beside them
+                xs.append((i + j) / 2 / px_mm)
+            i = j
+        else:
+            i += 1
+    xs = np.array(xs)
+    if len(xs) < 20:
+        return None, f"only {len(xs)} fingers"
+    fx = np.array(sorted(p[1] for p in F.pads(fp_id) if p[0].startswith("B")))
+    # the key: the widest gap between fingers. Align the long section after it (B12 on), which
+    # carries most of the signals; the library's gap may differ from the card's (it does on
+    # the sample card: 3.0 mm in KiCad 9, 4.0 mm on the card)
+    g = int(np.argmax(np.diff(xs)))
+    fg = int(np.argmax(np.diff(fx)))
+    lx, lf = xs[g + 1:], fx[fg + 1:]
+    n = min(len(lx), len(lf))
+    off = float(np.median(lx[:n] - lf[:n]))
+    res = np.abs(lx[:n] - (lf[:n] + off))
+    short_off = float(np.median(xs[:g + 1][-min(g + 1, fg + 1):] - fx[:fg + 1][-min(g + 1, fg + 1):] - off))
+    best = (float(np.median(res)), off)
+    top = (y0 + rows.min()) / px_mm
+    cx, cy = F.centre_of(fp_id)
+    padh = max(p[4] for p in F.pads(fp_id))
+    part, _ = footprint_part(fp_id, best[1] + cx, top + padh / 2 + cy, 0)
+    gaps = np.diff(xs)
+    note = (f"{len(xs)} gold fingers, pitch {np.median(gaps):.4f} mm; footprint aligned on the long "
+            f"section after the key (median residual {best[0]:.3f} mm); the short section is "
+            f"{short_off:+.2f} mm off the card's fingers (key gap {np.diff(xs)[g]:.2f} mm on the card, "
+            f"{np.diff(fx)[fg]:.2f} in the footprint)")
+    return part, note
+
+
+def assemble(side, half, px_full, labels, markings, clf, holes=(), front_parts=(), back_to_front=None,
+             registry=None, workers=8, half_path=None, cap_seeds=()):
+    """All finders on one side, then the pairing of labels to parts. Returns (parts, unpaired)."""
+    import footprints as F
+    px = px_full / 2
+    g8 = cv2.cvtColor(cv2.resize(np.ascontiguousarray(half[::2, ::2]), None, fx=0.5, fy=0.5,
+                                 interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+    rgb8 = cv2.resize(np.ascontiguousarray(half[::2, ::2]), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    px8 = px_full / 8
+    parts = []
+    # 1. repeated parts
+    for r in repeated_parts(g8, px8, SAMPLE_CARD_REPEATED, side):
+        pkg = r["package"]
+        fid = F.PACKAGES.get(pkg)
+        r["kind"] = "Q" if pkg.startswith("PDFN") else "M" if pkg.startswith("GDDR5") else "L"
+        r["footprint"] = fid
+        r["marking"] = {"choke 10x7": "R22", "GDDR5 BGA-170": "SAMSUNG K4G80325FB-HC25"}.get(pkg)
+        if fid and pkg.startswith("PDFN"):
+            r["angle_deg"], _ = F.best_angle(fid, [(p["x_mm"], p["y_mm"], p["w_mm"], p["h_mm"]) for p in r["pads"]], r["pin1"])
+        if pkg.startswith("GDDR5"):
+            r["angle_deg"] = (270 + r["angle_deg"]) % 360
+            r["footprint_generated"] = ("GDDR5 FBGA-170 12x14 mm, 0.8 mm (0.802 in the scan), 17 rows A-V x "
+                                        "columns 1-5, 10-14, A1 top left at angle 0; measured on the empty M1/M2")
+        parts.append(r)
+    # 2. round capacitors (seeded also by values the OCR read on their tops)
+    if side == "front":
+        caps = round_caps(rgb8, px8, seeds=[(x * px8, y * px8) for x, y in cap_seeds])
+        for c in caps:
+            if c["neg_angle"] is None:
+                sib = [o["neg_angle"] for o in caps if o is not c and o["neg_angle"] is not None
+                       and abs(o["d_ring"] - c["d_ring"]) < 0.3 and abs(o["x"] - c["x"]) < 3 * px8]
+                c["neg_angle"] = sorted(sib)[len(sib) // 2] if sib else 0
+        for c in caps:
+            x, y = c["x"] / px8, c["y"] / px8
+            a = int(round(c["neg_angle"] / 90.0)) * 90 % 360
+            fid = "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm" if 7.6 < c["d_ring"] < 9.8 else None
+            if fid:
+                q, _ = footprint_part(fid, x, y, a)
+            else:
+                q = dict(x_mm=x, y_mm=y, angle_deg=a, pads=[], pin1=None, footprint=None)
+            q.update(package=f"CP radial D{round(c['d_ring'] - 0.7)}", kind="C", height_mm=9.0,
+                     confidence=round(c["ring_support"], 3), w_mm=round(c["d_ring"], 2), h_mm=round(c["d_ring"], 2),
+                     how="aluminium top + silkscreen ring; polarity from the stripe on the top")
+            parts.append(q)
+    # 3. hand-placed parts, fitted to the solder
+    for dsg, pkg, x, y, a, note in SAMPLE_CARD_SEEDS[side]:
+        fid = F.PACKAGES.get(pkg) or (F.chip_footprint(pkg, prefix_of(dsg)[0]) if pkg in F.CHIP else None)
+        kind = KIND_OF_PACKAGE.get(pkg) or KIND_OF_PREFIX.get(prefix_of(dsg or "U"), "U")
+        if fid:
+            q, score = footprint_part(fid, x, y, a, half, px)
+            how = f"placed by hand, fitted to the solder ({score:.2f}); {note}"
+        else:
+            w, h = PACKAGE_SIZE[pkg]
+            q, score = dict(x_mm=x, y_mm=y, w_mm=w, h_mm=h, angle_deg=a, footprint=None, pads=[], pin1=None), None
+            how = f"placed by hand (outline only, no library footprint); {note}"
+        q.update(package=pkg, kind=kind, confidence=round(score, 3) if score is not None else None,
+                 designator_hint=dsg, how=how)
+        parts.append(q)
+    # 4. small packages by template (tantalums)
+    for q in templated_parts(half, g8, px, side):
+        if not any(inside(b, q["x_mm"], q["y_mm"]) for b in parts):
+            q["kind"] = "C" if q["package"].startswith("tantalum") else "U"
+            parts.append(q)
+    # 5. the edge connector and the empty BGA footprints
+    if side == "front":
+        q, note = pcie_edge(half, px)
+        if q:
+            q.update(package="PCIe x16 edge", kind="J", confidence=0.95, designator_hint=None, how=note)
+            parts.append(q)
+    for dsg, x, y, a in SAMPLE_CARD_EMPTY_BGA[side]:
+        pads = []
+        for n, bx, by, bw, bh in gddr5_balls():
+            qx, qy = turn(bx, by, a // 90)
+            pads.append(dict(x_mm=round(x + qx, 3), y_mm=round(y + qy, 3), w_mm=0.4, h_mm=0.4, shape="circle", number=n))
+        parts.append(dict(x_mm=x, y_mm=y, w_mm=12.2, h_mm=14.2, angle_deg=a, package="GDDR5 BGA-170", kind="M",
+                          footprint=None, footprint_generated="GDDR5 FBGA-170 12x14 mm, 0.8 mm, 17 rows A-V x columns "
+                          "1-5, 10-14, A1 top left at angle 0; measured on this footprint", pads=pads,
+                          pin1=[pads[0]["x_mm"], pads[0]["y_mm"]], populated=False, confidence=0.95,
+                          designator_hint=dsg, how="empty footprint: the ball pads fitted to the GDDR5 ball map"))
+    big = list(parts)
+    # 6. two-terminal parts and empty two-pad footprints
+    textboxes = [np.array(l["box_mm"]) for l in labels]
+    chips = []
+    for r in two_terminal(half_path, clf, px, workers=workers):
+        q = chip_from_box(r, px, populated=(r["cls"] == "P"))
+        if any(inside(b, q["x_mm"], q["y_mm"], 0.3) for b in big):
+            continue
+        if any(tb[:, 0].min() - 0.1 < q["x_mm"] < tb[:, 0].max() + 0.1 and
+               tb[:, 1].min() - 0.1 < q["y_mm"] < tb[:, 1].max() + 0.1 for tb in textboxes):
+            continue
+        chips.append(q)
+    # 7. small parts by their marking
+    parts += marked_parts(half, markings, px, parts + [c for c in chips if c["populated"]], codes=SAMPLE_CARD_SOT_CODES)
+    parts += chips
+    # 8. through-hole joints are round solder, not chips
+    H = [(hx, hy, hr) for hx, hy, hr in holes]
+    if side == "back" and back_to_front is not None:
+        Ainv = np.linalg.inv(np.vstack([np.array(back_to_front), [0, 0, 1]]))[:2]
+        for q in front_parts:
+            if "THT" in (q.get("footprint") or "") or q["package"].startswith(("Mini-Fit", "JST")):
+                for pd in q["pads"]:
+                    bx, by = Ainv @ [pd["x_mm"], pd["y_mm"], 1]
+                    H.append((bx, by, max(pd["w_mm"], pd["h_mm"]) / 2 + 0.3))
+    parts = [p for p in parts if not (p.get("how", "").startswith("two-terminal") and
+                                      any(math.hypot(p["x_mm"] - hx, p["y_mm"] - hy) < hr + 0.2 for hx, hy, hr in H))]
+    # 9. ids that stay the same from one run to the next
+    import footprints as F_
+    reg = registry if registry is not None else []
+    used = set()
+    nxt = max([int(r["id"][1:]) for r in reg] + [0]) + 1
+    for p in parts:
+        best = None
+        for r in reg:
+            if r["id"] in used or not (r["package"] == p["package"] or (r["package"] in F_.CHIP and p["package"] in F_.CHIP)):
+                continue
+            d = math.hypot(r["x"] - p["x_mm"], r["y"] - p["y_mm"])
+            if d < 0.6 and (best is None or d < best[0]):
+                best = (d, r["id"])
+        if best:
+            p["id"] = best[1]
+        else:
+            p["id"] = f"{side[0]}{nxt:04d}"
+            nxt += 1
+            reg.append(dict(id=p["id"], x=p["x_mm"], y=p["y_mm"], package=p["package"]))
+        used.add(p["id"])
+        p["designator"], p["designator_source"] = None, None
+    # 10. labels to parts
+    for dsg, x, y in SAMPLE_CARD_HAND_LABELS[side]:
+        for p in parts:
+            if inside(p, x, y):
+                p["designator"], p["designator_source"] = dsg, "hand (the label is half under the part)"
+    free = [l for l in labels if not any(p["designator"] == l["text"] for p in parts)]
+    todo = [p for p in parts if p["designator"] is None]
+    pairs, unpaired = pair_designators(todo, free)
+    for i, j in pairs:
+        todo[j]["designator"] = free[i]["text"]
+        todo[j]["designator_source"] = f"OCR ({free[i]['votes']} of 3 scales)"
+        todo[j]["label_mm"] = [round(free[i]["x_mm"], 3), round(free[i]["y_mm"], 3)]
+        k = KIND_OF_PREFIX.get(prefix_of(free[i]["text"]))
+        if todo[j].get("how", "").startswith("two-terminal") and k in ("R", "C", "L") and k != todo[j]["kind"]:
+            todo[j]["kind"] = k
+            todo[j]["footprint"] = F.chip_footprint(todo[j]["package"], k)
+    for p in parts:
+        h = p.pop("designator_hint", None)
+        if h and p["designator"] is None and not any(q["designator"] == h for q in parts):
+            p["designator"], p["designator_source"] = h, "hand (read on the scan; the OCR missed it)"
+        elif h and p["designator"] != h:
+            p["designator_note"] = f"read by hand as {h}"
+    return parts, [free[i] for i in unpaired]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("scan", help="the squared, stitched scan of one side (full size)")
+    ap.add_argument("out", help="parts JSON to write")
+    ap.add_argument("--side", choices=("front", "back"), required=True)
+    ap.add_argument("--px-per-mm", type=float, default=PX_PER_MM)
+    ap.add_argument("--work", help="folder for the caches (half-size picture, OCR, ids); default next to OUT")
+    ap.add_argument("--model-cache", help="trained classifier (a pickle this program writes; keep it out of git); "
+                    "default: parts_model.pkl in --work")
+    ap.add_argument("--other-half", help="the other side's half-size .npy, needed only to train the classifier "
+                    "(the labels are on both sides)")
+    ap.add_argument("--sides", help="session A's sides.json: holes (through-hole joints aren't chips) and back_to_front")
+    ap.add_argument("--front-parts", help="the front's parts JSON (its through-hole pads, seen from the back)")
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--debug", help="overlay picture to write")
+    a = ap.parse_args()
+    work = a.work or os.path.dirname(os.path.abspath(a.out))
+    os.makedirs(work, exist_ok=True)
+    pxf = a.px_per_mm
+    # half-size picture, once
+    half_path = os.path.join(work, f"{a.side}_half.npy")
+    if not os.path.exists(half_path):
+        print("reading the scan at half size ...", flush=True)
+        img = cv2.imread(a.scan, cv2.IMREAD_REDUCED_COLOR_2)
+        np.save(half_path, np.ascontiguousarray(img[:, :, ::-1]))
+        del img
+    half = np.load(half_path, mmap_mode="r")
+    # OCR at three scales, once
+    readings = {}
+    for f in (2, 4, 8):
+        p = os.path.join(work, f"{a.side}_ocr_{f}.json")
+        if not os.path.exists(p):
+            print(f"reading the silkscreen at 1/{f} ...", flush=True)
+            json.dump(read_text(half, f), open(p, "w"))
+        readings[f] = json.load(open(p))
+    labels = labels_from_readings(readings, half, pxf)
+    markings = markings_from_readings(readings, pxf)
+    print(f"{len(labels)} labels, {len(markings)} markings", flush=True)
+    # the classifier
+    halves = {a.side: half}
+    if a.other_half:
+        halves["back" if a.side == "front" else "front"] = np.load(a.other_half, mmap_mode="r")
+    cache = a.model_cache or os.path.join(work, "parts_model.pkl")
+    if not os.path.exists(cache) and len(halves) < 2:
+        ap.error("no trained classifier yet: give --other-half (the other side's half-size .npy) to train one")
+    clf = load_or_train(cache, halves, pxf / 2)
+    holes, b2f, front_parts = [], None, []
+    if a.sides:
+        S = json.load(open(a.sides))
+        holes = [(h["x_mm"], h["y_mm"], max(h.get("outer_mm") or h["d_mm"], h["d_mm"]) / 2)
+                 for h in S["holes"] if h["side"] == a.side and h["kind"] != "mounting"]
+        b2f = S["back_to_front"]["matrix"]
+    if a.front_parts:
+        front_parts = json.load(open(a.front_parts))["parts"]
+    reg_path = os.path.join(work, f"ids_{a.side}.json")
+    reg = json.load(open(reg_path)) if os.path.exists(reg_path) else []
+    # values printed big on can tops (1200, 16V, RL728) seed the search for round capacitors
+    cap_seeds = [(np.mean([p[0] for p in r["box"]]) / pxf, np.mean([p[1] for p in r["box"]]) / pxf)
+                 for rs in readings.values() for r in rs
+                 if r["sc"] > 0.8 and re.fullmatch(r"\d{2,4}|\d+(\.\d)?V|R[LS]\d{3}", r["t"])]
+    parts, unpaired = assemble(a.side, half, pxf, labels, markings, clf, holes, front_parts, b2f, reg,
+                               a.workers, half_path, cap_seeds)
+    json.dump(reg, open(reg_path, "w"))
+    out = dict(side=a.side, image=os.path.basename(a.scan), px_per_mm=pxf, parts=parts,
+               unpaired_labels=[dict(text=l["text"], x_mm=round(l["x_mm"], 3), y_mm=round(l["y_mm"], 3)) for l in unpaired])
+    tmp = a.out + ".tmp"
+    json.dump(out, open(tmp, "w"), indent=1, default=float)
+    os.replace(tmp, a.out)
+    pop = [p for p in parts if p.get("populated", True)]
+    print(f"{len(parts)} entries: {len(pop)} fitted parts, {len(parts) - len(pop)} empty footprints; "
+          f"{sum(1 for p in parts if p['designator'])} named, {len(unpaired)} labels unpaired", flush=True)
+
+
+if __name__ == "__main__":
+    main()

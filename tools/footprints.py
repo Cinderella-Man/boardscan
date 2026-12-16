@@ -77,11 +77,18 @@ PACKAGES = {
 }
 
 
+def exists(fp_id):
+    lib, name = fp_id.split(":")
+    return os.path.exists(os.path.join(LIB, lib + ".pretty", name + ".kicad_mod"))
+
+
 def chip_footprint(code, kind):
-    """'0603', 'R' -> 'Resistor_SMD:R_0603_1608Metric'."""
+    """'0603', 'R' -> 'Resistor_SMD:R_0603_1608Metric'. Where the library has no footprint of
+    that kind in that size (KiCad 9 has no C_2010), the resistor one: the land is the same."""
     lib, pre = {"R": ("Resistor_SMD", "R"), "C": ("Capacitor_SMD", "C"), "L": ("Inductor_SMD", "L"),
                 "D": ("Diode_SMD", "D"), "F": ("Fuse", "Fuse")}.get(kind, ("Resistor_SMD", "R"))
-    return f"{lib}:{pre}_{code}_{CHIP_METRIC[code]}Metric"
+    fp = f"{lib}:{pre}_{code}_{CHIP_METRIC[code]}Metric"
+    return fp if exists(fp) else f"Resistor_SMD:R_{code}_{CHIP_METRIC[code]}Metric"
 
 
 def chip_code(length_mm, width_mm, with_solder=True):

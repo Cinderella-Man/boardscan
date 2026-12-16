@@ -66,23 +66,40 @@ the empty transistor footprints on the right (not listed: no marking, no body)](
 - Two-terminal parts get R or C from their body colour (beige, brown, white: capacitor; black:
   resistor) unless a label says otherwise; inductors and diodes in chip packages come out as R
   or C.
-- The PCIe footprint's short section (B1-B11) is 1 mm off this card's fingers: the card's key
-  gap is 4.0 mm, the footprint's 3.0 mm.
+- KiCad 9's `BUS_PCIexpress_x16` doesn't fit this card's edge exactly: the gap at the key is
+  4.0 mm on the card and 3.0 mm in the footprint. The footprint is aligned on the long section
+  (B12-B82, which carries most signals; median residual 0.026 mm), so its short section (B1-B11)
+  sits 1.06 mm off the card's fingers.
 
 ## How to run
 
-The tool works on the half-size side image as a NumPy array (`np.save` of the squared mosaic
-shrunk by 2) and on the OCR readings of the side. In one session on the sample card:
-
 ```
-two_terminal(side.npy, classifier, px_per_mm)        # chips and empty footprints
-repeated_parts(...), round_caps(...), templated_parts(...), marked_parts(...)
-footprint_part(fp_id, x, y, angle, img, px_per_mm)   # a hand-placed part, fitted to the solder
-pair_designators(parts, labels)
+python3 tools/find_parts.py front_square.jpg parts_front.json --side front --work cache \
+        --other-half cache/back_half.npy --sides sides.json
+python3 tools/find_parts.py back_square.jpg parts_back.json --side back --work cache \
+        --sides sides.json --front-parts parts_front.json
 ```
 
-The card-specific data (the examples to match, the hand-placed parts, the transistor codes) are
-tables near the top of each section in `find_parts.py` (`SAMPLE_CARD_*`).
+Needs OpenCV, NumPy, SciPy, scikit-image, scikit-learn, RapidOCR (with onnxruntime) and KiCad's
+`pcbnew` module and footprint library (`KICAD_FOOTPRINTS` if not in `/usr/share/kicad/footprints`).
+
+- The scans are the published full-size images of boardscan-images (`graphics-card-front`,
+  `graphics-card-back-v3`), squared with `square.py`. Read once at half size (about 1.3 GB as an
+  array per side, kept in `--work`).
+- OCR at three scales: about 4 minutes per side on 4 cores, kept in `--work`.
+- The classifier is trained from `tools/parts_labels.json` (757 hand-labelled rectangles on both
+  sides of the sample card, with the side, the rectangle in side mm and the class) the first time
+  it is needed: about 7 s, deterministic (fixed seed). Training crops the labelled regions out of
+  both sides, so the first run needs the other side's half-size array too (`--other-half`; it is
+  written by the other side's run, or by any run on that side). The trained model is a pickle
+  kept in `--model-cache` (default `--work/parts_model.pkl`): it is made on your machine and
+  never committed. Cross-validated on the labels: fitted part precision 0.92, recall 0.92.
+- After that a side takes about a minute (10 cores).
+- `ids_<side>.json` in `--work` keeps part ids stable between runs.
+
+The card-specific data (the examples to match, the hand-placed parts, the transistor codes, the
+labels hidden under parts) are tables in `find_parts.py` named `SAMPLE_CARD_*`. Another card
+needs its own; the rest is general.
 
 ## Output format
 
