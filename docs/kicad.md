@@ -35,7 +35,7 @@ hand, not a readable diagram. `--region` cuts out one section and `--side` one s
 reaches only one pin on the sheet (a trace that goes out of sight) gets no label, unless
 `--all-labels`; empty footprints and plain holes are left out unless `--dnp`. On the sample
 card the whole-card schematic (895 symbols) gives, through KiCad's own netlist export, exactly
-the board's 25 nets that join two or more fitted pins.
+the board's 25 nets that join two or more fitted pins (16 seen, 9 inferred).
 
 ## Running it
 
@@ -88,10 +88,10 @@ copper tool finds those, the pads and the vias, but:
 - **Traces end where they go out of sight**: under a part, or into a via towards an inner layer.
   Of the front's 3,870 free trace ends, 3,480 end at neither a pad nor a via.
 
-So the nets the outer layers give are small pieces. With both sides' parts, copper (10,852
-track segments, 7.8 m on the front and 5.0 m on the back) and vias (5,430 from the registration
-and 1,473 more that only the copper tool saw), 38 nets join two or more pads (25 of them between
-fitted parts).
+So the nets the outer layers give are small pieces. With both sides' parts, copper (10,852 track
+segments, 7.8 m on the front and 5.0 m on the back) and vias (5,430 from the registration and
+1,473 more that only the copper tool saw), 29 nets join two or more pads, and only 16 of them
+join two fitted pins. (With the 9 inferred power nets below, that makes 38 and 25.)
 
 Joining has to be strict, or it makes up connections. Testing against a pad's bounding box
 instead of its shape let the vias between a memory chip's balls chain 62 balls into one "net";

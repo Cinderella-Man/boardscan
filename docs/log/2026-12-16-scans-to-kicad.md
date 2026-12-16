@@ -49,9 +49,9 @@ with its own tool and doc, and one more put them together:
 **Copper pours don't show through black solder mask.** No tone or colour difference was
 measurable between mask over copper and mask over bare laminate. The planes that carry power are
 invisible, and a trace that goes under a part or into a via is lost. So the outer layers give
-only small pieces of nets: 38 nets join two or more pads (25 between fitted parts). The power
-stage's main connections went in by hand, inferred from the circuit and labelled as inferred.
-Its schematic then reads as five phase rows. See [kicad.md](../kicad.md).
+only small pieces of nets: 29 nets join two or more pads, and only 16 join two fitted pins. The
+power stage's main connections went in by hand, inferred from the circuit and labelled as
+inferred. Its schematic then reads as five phase rows. See [kicad.md](../kicad.md).
 
 **Joining has to be strict, or it invents connections.** Testing a via against a pad's
 bounding box instead of its shape chained 62 balls of a memory chip into one "net". A line seen
