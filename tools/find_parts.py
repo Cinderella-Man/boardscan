@@ -555,6 +555,10 @@ def box_candidates(L, chroma, px_mm, max_len_mm=8.0):
                     else:
                         y0_ = b[1] + k * piece * px_mm
                         out.append((b[0], y0_, b[2], y0_ + piece * px_mm, 0, 4))
+    # end caps as whole components, a body apart (a dark brown body joins neither)
+    if EXTRA_CAP_SOURCE:
+        for i, j, a in pair_candidates(B2, lines, px_mm, max_gap_mm=2.5, min_gap_mm=0.3, max_blob_mm=2.0):
+            out.append((min(B2[i, 0], B2[j, 0]), min(B2[i, 1], B2[j, 1]), max(B2[i, 2], B2[j, 2]), max(B2[i, 3], B2[j, 3]), a, 6))
     adj = pair_candidates(B2, lines, px_mm, max_gap_mm=0.4, min_gap_mm=-0.15, max_area_ratio=15.0)
     nxt = {}
     for i, j, a in adj:
