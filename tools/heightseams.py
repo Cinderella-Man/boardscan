@@ -2,7 +2,7 @@
 """Compose openflexure's stitch again with seams that keep tall parts whole.
 
   heightseams.py OFS_DIR OUT_JPG [--map MAP_DIR [--tall 2.5]] [--overlaps [--min-height 0.8] [--heights NPY]]
-                 [--grow 0.5] [--big auto|plain|moved] [--plan PLAN.jpg] [--save NPZ] [--dry]
+                 [--grow 0.5] [--big auto|plain|moved] [--blend MM] [--plan PLAN.jpg] [--save NPZ] [--dry]
 
 openflexure places the photos well, but cuts between them wherever the nearest photo centre
 changes, also across the top of a capacitor 8 mm tall, where neighbouring photos don't agree.
@@ -487,6 +487,74 @@ def register_big(label, parts, tiles, big="auto", small=None, margin_mm=0.3, min
     return moved
 
 
+def tone_field(tiles, label, blend_mm, clamp=12.0, low_sigma=4.0, flat_clamp=48.0):
+    """How much to brighten or darken each spot (RGB, 1/Q size) so that brightness and colour
+    run smoothly across the seams, while the detail still comes from one photo.
+
+    Even after tone_flat.py, two neighbouring photos can differ by a few grey levels at the
+    same spot (shiny parts, the lamp's angle, the out-of-focus bed), and a hard seam shows that
+    as a step: rectangles on the GPU's die and on the bed. Feathering the seams would hide the
+    step but doubles every edge where the photos disagree, around raised parts. So this blends
+    only the low frequencies (two-band blending): each photo is blurred (low_sigma px at 1/Q),
+    the blurred photos are weighted by their share of the photo choice, itself blurred blend_mm
+    wide, and the field is that blend minus each spot's own photo blurred. Added to the hard
+    composite it leaves the detail of the chosen photo on the blended brightness. Where the
+    photos disagree in place (parallax), the blurred difference is an edge, not a brightness
+    change, so the field is clamped to +-clamp grey levels near texture, and to +-flat_clamp
+    on flat surfaces (the bed, a die), where there is no edge to leak and two photos can differ
+    by 30-40 grey levels. -> (field, hard composite), both (H/Q, W/Q, 3) float32."""
+    hq, wq = label.shape
+    r = max(1, int(blend_mm * tiles.px_mm / Q))
+    num = np.zeros((hq, wq, 3), np.float32)
+    den = np.zeros((hq, wq), np.float32)
+    hard = np.zeros((hq, wq, 3), np.float32)
+    own_low = np.zeros((hq, wq, 3), np.float32)
+    for i, name in enumerate(tiles.names):
+        x0, y0, x1, y1 = tiles.frame_q(i)
+        im = Image.open(os.path.join(tiles.dir, name))
+        im.draft("RGB", (tiles.tw // Q, tiles.th // Q))
+        sm = np.asarray(im.convert("RGB"), np.float32)
+        h, w = min(y1 - y0, sm.shape[0], hq - y0), min(x1 - x0, sm.shape[1], wq - x0)
+        mine = label[y0:y0 + h, x0:x0 + w] == i
+        if not mine.any():
+            continue
+        # the photo's weight reaches r past its share of the photo choice, also past its own
+        # frame at the canvas edges, so work in a window r wider than the frame, with the
+        # blurred photo carried on beyond its frame by repeating its edge: a weight that stopped
+        # at the frame's border made the field jump in a band there
+        wx0, wy0 = max(x0 - r, 0), max(y0 - r, 0)
+        wx1, wy1 = min(x0 + w + r, wq), min(y0 + h + r, hq)
+        low = cv2.GaussianBlur(sm[:h, :w], (0, 0), low_sigma)
+        low = cv2.copyMakeBorder(low, y0 - wy0, wy1 - (y0 + h), x0 - wx0, wx1 - (x0 + w), cv2.BORDER_REPLICATE)
+        win_mine = np.zeros((wy1 - wy0, wx1 - wx0), np.float32)
+        win_mine[y0 - wy0: y0 - wy0 + h, x0 - wx0: x0 - wx0 + w] = mine
+        wgt = cv2.blur(win_mine, (2 * r + 1, 2 * r + 1), borderType=cv2.BORDER_CONSTANT)
+        num[wy0:wy1, wx0:wx1] += wgt[..., None] * low
+        den[wy0:wy1, wx0:wx1] += wgt
+        hard[y0:y0 + h, x0:x0 + w][mine] = sm[:h, :w][mine]
+        own_low[wy0:wy1, wx0:wx1][win_mine > 0] = low[win_mine > 0]
+    field = num / np.maximum(den, 1e-6)[..., None] - own_low
+    field[(den < 1e-6) | (label < 0)] = 0                     # nothing outside the stitched area
+    del num, own_low
+    g = hard.mean(axis=2)
+    m = cv2.blur(g, (9, 9))
+    sd = np.sqrt(np.maximum(cv2.blur(g * g, (9, 9)) - m * m, 0))
+    sd = cv2.dilate(sd, np.ones((9, 9), np.uint8))            # an edge nearby counts as not flat
+    limit = clamp + (flat_clamp - clamp) * np.clip((6.0 - sd) / 4.0, 0, 1)
+    np.clip(field, -limit[..., None], limit[..., None], out=field)
+    return field, hard
+
+
+def apply_tone(canvas, field, rows=512):
+    """Add the 1/Q tone field to the full-size canvas, a strip at a time."""
+    H, W = canvas.shape[:2]
+    for y in range(0, H, rows):
+        y1 = min(y + rows, H)
+        f = np.repeat(np.repeat(field[y // Q: (y1 - 1) // Q + 1], Q, axis=0), Q, axis=1)
+        f = f[y - (y // Q) * Q: y - (y // Q) * Q + (y1 - y), :W]
+        canvas[y:y1] = np.clip(canvas[y:y1].astype(np.float32) + f, 0, 255).astype(np.uint8)
+
+
 def paste_moved(canvas, tiles, moved, feather_mm=0.3):
     """Put the moved pieces in: canvas p <- photo b at p + shift, blended into what is around
     over feather_mm outside the piece, so its edge on the board is soft instead of a step."""
@@ -557,6 +625,8 @@ def main():
     p.add_argument("--plan", help="write a picture of the photo choice (1/16 size)")
     p.add_argument("--save", help="write the photo choice and the tall mask (1/Q size) to this .npz")
     p.add_argument("--dry", action="store_true", help="decide only, don't compose")
+    p.add_argument("--blend", type=float, default=0.0, metavar="MM",
+                   help="blend brightness and colour (not detail) across every seam, MM mm each side (0: off)")
     p.add_argument("--big", choices=["auto", "plain", "moved"], default="auto",
                    help="parts too big for one photo: plain seams, the neighbours moved to match, "
                         "or whichever cuts across the part less (auto)")
@@ -604,6 +674,11 @@ def main():
     if not args.dry:
         canvas = compose(tiles, label, t0)
         paste_moved(canvas, tiles, moved)
+        if args.blend > 0:
+            field, _ = tone_field(tiles, label, args.blend)
+            apply_tone(canvas, field)
+            del field
+            print(f"brightness and colour blended across the seams, {args.blend} mm each side", flush=True)
         Image.fromarray(canvas).save(args.out, quality=95)
         print(f"{tiles.W} x {tiles.H} -> {args.out} in {time.time() - t0:.0f} s")
 

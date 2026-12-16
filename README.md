@@ -316,6 +316,16 @@ tools/seam_audit.py scans/card-ofs scans/audit       # how far apart photos are 
   with one flat top (a choke) is cut where the two photos agree, with the second one moved to
   line the top up; one that isn't flat (a connector, its legs sloping to the board) keeps
   ordinary seams. `--plan` draws the choice, `--save` keeps it for `seam_audit.py --labels`.
+- `--blend MM` evens out brightness and colour across the seams. Two neighbouring photos can
+  differ by a few grey levels at the same spot (shiny parts, the out-of-focus bed), and a hard
+  seam shows that as a step. Each photo's low frequencies are blended over MM mm on each side of
+  every seam, while the detail still comes from one photo, so nothing doubles where the photos
+  disagree. On the sample card, 0.5 mm took the median brightness step across seams on flat
+  surfaces from 3.3 to 1.4 grey levels on the front and from 3.2 to 1.4 on the back (two points
+  the same distance apart elsewhere differ by 1.0), and the bed's photo-sized patches fade into
+  shading. It moves nothing, so `seam_audit.py`'s numbers don't change. At the canvas's left
+  and right edges, where the turned board leaves strips narrower than the blend, a faint band
+  can remain on the bed.
 - `seam_audit.py` phase-correlates the two photos at points every 0.4 mm along every seam and
   maps the offsets: a few px is registration noise, tens of px is a part cut in two. Audits
   made before 16 December 2026 are off: OpenCV 4.10's `phaseCorrelate(a, b, window)`
