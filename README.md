@@ -279,6 +279,16 @@ On the sample card it ties openflexure on the back and fits the front's overlaps
 gives no fewer badly broken seams on the front (see Notes), so the published pictures still use
 openflexure's placement.
 
+`frame_warp.py` measures the bend that every photo shares (lens distortion, the camera's slight
+tilt) from a scan's overlaps and resamples the photos to take it out. Place warped photos with
+`grid_stitch.py` (openflexure put them a few px off the board):
+
+```bash
+tools/frame_warp.py fit scans/card-ofs --out scans/card-warp.json
+tools/frame_warp.py apply scans/card-ofs scans/card-ofs-warped --warp scans/card-warp.json
+tools/grid_stitch.py scans/card-ofs-warped scans/card-grid
+```
+
 openflexure takes each pixel from the nearest photo, and on a board with tall parts that cuts
 some of them (see Notes: neighbouring photos see a tall part up to 0.65 mm apart).
 `heightseams.py` keeps openflexure's positions and chooses each pixel's photo again: every tall
@@ -526,6 +536,19 @@ so it shows fewer of them. With `heightseams.py --tall 1.0` instead of 2.5, so t
 around ~1 mm parts too, the published front's points 25 px or more apart drop from 596 to 474
 (audited on the photo choice; big parts' moved photos not included).
 
+**Every photo is bent the same way, a little.** Inside an overlap the offset between two photos
+isn't constant: it varies by 1.9 px rms on the back and 2.4 on the front, and one warp shared by
+every frame (`frame_warp.py`, a polynomial of degree 2 and 3 in the position in the frame)
+explains half of that. It reaches 8 to 11 px at the frame's corners, but only 2 to 3 px within
+the middle half of the frame, which is all a photo gives the stitch. Fitted on one side of the
+card it does two thirds as well on the other (the back's spread: 1.95 px rms, 0.95 with its own
+fit, 1.04 with the front's), so it is mostly the camera. Warped and placed with
+`grid_stitch.py`, the seams' slope about halves (back 0.0011 to 0.0006, front v3 0.0016 to
+0.0007) and seam points off across the line between the photos' centres drop by about a
+fifth. Points 25 px or more apart don't change (back 13 to 18 against 10, front v3 689 against
+714: tall parts again), and side by side at ten random seam spots on each side the stitches look
+the same, so the published pictures don't use it.
+
 **Each photo is darker in the middle and at the bottom than at the edges.** With the light
 coming from one side and the lens a few centimetres above the board, the lens shades the
 board under it. Together with ordinary vignetting, this showed up as a brightness step at
@@ -607,9 +630,8 @@ R, G and B as separate pages.
 - Using openflexure's positions with `mosaic.py`'s soft seams at full resolution.
 - Lining up a stack's shots by a shift only (no scaling), so that tall parts land where they
   belong in every photo.
-- Correcting the camera's slight tilt against the board: every scan's overlaps show the same
-  magnification gradient across the frame, and it is the same in all photos, so one fitted
-  warp for all of them should take most of what is left of the seams on flat board.
+- Seams that go around every part taller than ~1 mm: what is left of the far-apart seam points
+  on the front is that, under any placement, merge or warp tried so far.
 - Seams around ~1 mm parts on the front (`heightseams.py --tall 1.0`), checked by eye where the
   big parts' neighbours are moved.
 - Homing and soft limits. On this machine the limit switches stopped a trace twice.
