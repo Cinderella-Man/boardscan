@@ -14,8 +14,10 @@ What it finds, and how (docs/copper.md has the numbers and the reasons):
 - Traces. Under black solder mask a trace isn't a different colour: it is a ridge of about
   0.03 mm in the mask, and its crest catches the side light. A ridge filter at each routing angle
   (0, 45, 90, 135 degrees), non-maximum suppression and hysteresis on the filter's own noise level
-  give centre lines, which are straightened into segments with the crest's width. Lines that
-  hug outlines, cross other lines, bridge two traces or sit on a via's rim are not copper.
+  give centre lines, which are straightened into segments with the crest's width. A wider
+  trace shows both edges: parallel pairs closer than 0.15 mm become one segment with the gap as
+  width. Lines that hug outlines, cross other lines, bridge two traces or sit on a via's rim are
+  not copper.
 - Pads: bright blobs that are glossy (silkscreen is an even matt white), at least 0.15 mm wide.
 - Vias: round rims on the mask (gradient Hough transform), darker inside than around; --dots
   adds plain dark dots.
@@ -41,12 +43,15 @@ LO_MAD, HI_MAD = 5.0, 10.0              # ridge levels: median + this many sprea
 BUSY_MAX = 0.10                         # share of stray ridge pixels that marks texture, not mask
 PAD_MIN_MM, PAD_MIN_AREA_MM2 = 0.15, 0.03  # smaller bright blobs are dust or glints
 PAD_MAX_ASPECT = 7.0                    # thinner and longer than this: a silkscreen line
+PAD_MIN_FILL = 0.6                      # share of its rectangle a pad fills (a round one 0.79)
 PAD_MAX_MM = 8.0                        # longer ones are outlines or labels
 PAD_FUSE_MM = 0.08                      # gaps this small inside one pad are closed
 MASK_L_MAX = 48                         # plain mask is darker than this (L 3-20 front, up to 40 back)
 NEAR_BRIGHT_MM = 0.14                   # no trace search this close to silkscreen, pads, parts
 HUG_MM, HUG_SHARE = 0.25, 0.7           # a line this close beside a bright edge, most of its length, is an outline
+UNCROSS_MANY = 4                        # a line crossing this many others is an outline or a seam
 CROSS_END_MM = 0.08                     # crossings closer than this to an end are joints, not crossings
+FLANK_MM = 0.15                         # parallel ridges closer than this are one trace's two edges
 GAP_MM = 0.35                           # and for this long anywhere else (dust, a faint stretch)
 SILK_GAP_MM = 0.6                       # a trace may vanish under silkscreen for this long
 TEE_MIN_MM = 0.5                        # shorter pieces don't make T-joins
@@ -54,6 +59,7 @@ EDGE_TEES = 3                           # a line this many traces end on is an e
 MAX_TEES = 2                            # a line this many trace ends land on takes no T-joins
 THROUGH_MM = 0.25                       # a back via this close to a front via (registered) is the same hole
 OUTLINE_MARGIN_MM = 0.3                 # tracks and vias this close to the board edge are dropped
+BODY_MAX_MM = 30.0                      # larger 'parts' (the card edge) aren't masked as bodies
 PAD_VIA_MM = 0.3                        # vias this close to a pad are listed with it (pad_vias)
 RIM_MM = 0.3                            # short lines centred this close to a via are its rim
 PASS_MIN_MM = 0.6                       # only lines this long can show that a via is false
@@ -327,25 +333,31 @@ def crossings(segs, end_px, cell=256, pairs_out=None):
 
 
 def uncross(segs, end_px):  # -> indices of the segments kept
-    """Drop lines that cross others, the worst first: lines crossing 4 or more, then 3, then
-    2 (counted again after each round, since a false line's victims are then free); of two
-    lines that cross only each other, the shorter."""
+    """Drop lines that cross others: first those crossing UNCROSS_MANY or more (counted again
+    after each round, since a false line's victims are then free), then, of every remaining
+    crossing pair, the shorter line."""
     idx = list(range(len(segs)))
-    for k in (4, 3, 2):
-        while True:
-            c = crossings([segs[i] for i in idx], end_px)
-            if not len(c) or c.max() < k:
-                break
-            idx = [i for i, n in zip(idx, c) if n < k]
-    pairs = []
-    crossings([segs[i] for i in idx], end_px, pairs_out=pairs)
-    drop = set()
-    for a, b in pairs:
-        i, j = idx[a], idx[b]
-        li = math.hypot(segs[i][2] - segs[i][0], segs[i][3] - segs[i][1])
-        lj = math.hypot(segs[j][2] - segs[j][0], segs[j][3] - segs[j][1])
-        drop.add(i if li < lj else j)
-    return [i for i in idx if i not in drop]
+    while True:                                # outlines and seams cut across many lines
+        c = crossings([segs[i] for i in idx], end_px)
+        if not len(c) or c.max() < UNCROSS_MANY:
+            break
+        idx = [i for i, n in zip(idx, c) if n < UNCROSS_MANY]
+    # the rest one crossing at a time, the shorter line goes: a fibre or a speck across a
+    # long trace must not take the trace with it
+    length = {i: math.hypot(segs[i][2] - segs[i][0], segs[i][3] - segs[i][1]) for i in idx}
+    while True:
+        pairs = []
+        crossings([segs[i] for i in idx], end_px, pairs_out=pairs)
+        if not pairs:
+            break
+        drop = set()
+        for a, b in sorted(pairs, key=lambda ab: min(length[idx[ab[0]]], length[idx[ab[1]]])):
+            i, j = idx[a], idx[b]
+            if i in drop or j in drop:
+                continue
+            drop.add(i if length[i] < length[j] else j)
+        idx = [i for i in idx if i not in drop]
+    return idx
 
 
 def join_across(segs, bright, px_mm, gap_mm=SILK_GAP_MM):
@@ -380,6 +392,49 @@ def join_across(segs, bright, px_mm, gap_mm=SILK_GAP_MM):
     return pairs
 
 
+def merge_flanks(segs, widths, px_mm, max_mm=None):
+    """A trace wider than about 0.07 mm shows both its edges as two parallel ridges, 0.06-0.13
+    mm apart. Parallel pairs closer than FLANK_MM (well under the 0.21 mm pitch of a
+    differential pair) that overlap along most of the shorter one become one segment down the
+    middle, as long as both together, with the gap between the ridges (plus 0.02 mm) as its
+    width. Returns new (segs, widths)."""
+    from scipy.spatial import cKDTree
+    max_px = (max_mm or FLANK_MM) * px_mm
+    n = len(segs)
+    if n < 2:
+        return segs, widths
+    A = np.array([sg[:4] for sg in segs], float)
+    L = np.hypot(A[:, 2] - A[:, 0], A[:, 3] - A[:, 1])
+    tree = cKDTree((A[:, :2] + A[:, 2:]) / 2)
+    cand = []
+    for i in range(n):
+        a = segs[i][4]
+        c, s_ = math.cos(math.radians(ROUTING_DEG[a])), math.sin(math.radians(ROUTING_DEG[a]))
+        ti = sorted((A[i, 0] * c + A[i, 1] * s_, A[i, 2] * c + A[i, 3] * s_))
+        oi = (-(A[i, 0] + A[i, 2]) * s_ + (A[i, 1] + A[i, 3]) * c) / 2
+        for j in tree.query_ball_point((A[i, :2] + A[i, 2:]) / 2, L[i] / 2 + L.max() / 2 + max_px):
+            if j <= i or segs[j][4] != a:
+                continue
+            tj = sorted((A[j, 0] * c + A[j, 1] * s_, A[j, 2] * c + A[j, 3] * s_))
+            oj = (-(A[j, 0] + A[j, 2]) * s_ + (A[j, 1] + A[j, 3]) * c) / 2
+            ov = min(ti[1], tj[1]) - max(ti[0], tj[0])
+            if abs(oi - oj) <= max_px and ov >= 0.5 * min(L[i], L[j]):
+                cand.append((abs(oi - oj), i, j, ti, tj, oi, oj, c, s_))
+    used, out_s, out_w = set(), [], []
+    for d, i, j, ti, tj, oi, oj, c, s_ in sorted(cand):
+        if i in used or j in used:
+            continue
+        used |= {i, j}
+        t0, t1, o = min(ti[0], tj[0]), max(ti[1], tj[1]), (oi + oj) / 2
+        out_s.append((t0 * c - o * s_, t0 * s_ + o * c, t1 * c - o * s_, t1 * s_ + o * c, segs[i][4]))
+        out_w.append(d / px_mm + 0.02)
+    for i in range(n):
+        if i not in used:
+            out_s.append(segs[i])
+            out_w.append(widths[i])
+    return out_s, out_w
+
+
 def bridges(segs, px_mm, cell=256):
     """Segments whose both ends land on the body of other segments (T at both ends): a speck
     or fibre lying across two neighbouring traces, which would join them; and segments that
@@ -399,6 +454,7 @@ def bridges(segs, px_mm, cell=256):
                 buckets.setdefault((cx, cy), []).append(i)
     d = a[:, 2:] - a[:, :2]
     L = np.hypot(d[:, 0], d[:, 1]) + 1e-9
+    ang = np.array([s[4] for s in segs])
     tees = np.zeros(n, int)                     # ends of this segment that land on another's body
     received = np.zeros(n, int)                 # other segments' ends that land on this one's body
     for i in range(n):
@@ -409,6 +465,7 @@ def bridges(segs, px_mm, cell=256):
             t = ((e - a[cand, :2]) * d[cand]).sum(1) / L[cand]          # along, in pixels
             off = np.abs((e[0] - a[cand, 0]) * d[cand, 1] - (e[1] - a[cand, 1]) * d[cand, 0]) / L[cand]
             on = cand[(off < near) & (t > inner) & (t < L[cand] - inner)]
+            on = on[ang[on] != ang[i]]                 # beside a parallel line: its other flank
             if len(on):
                 tees[i] += 1
                 received[on] += 1
@@ -487,8 +544,9 @@ def _tile_nodes(args):
     X0, Y0, X1, Y1 = max(0, x0 - MARGIN), max(0, y0 - MARGIN), min(W, x1 + MARGIN), min(H, y1 + MARGIN)
     bgr = IMG[Y0:Y1, X0:X1]
     metal = metal_mask(bgr, px_mm)
-    _, _, mask, bright = surface(bgr, px_mm)
-    clear = cv2.distanceTransform((~(bright | metal)).astype(np.uint8), cv2.DIST_L2, 5)
+    L, chroma, mask, bright = surface(bgr, px_mm)
+    copper = (chroma > 20) & (L > 20)                  # exposed copper: drain tabs, rings
+    clear = cv2.distanceTransform((~(bright | metal | copper)).astype(np.uint8), cv2.DIST_L2, 5)
     vias = find_vias(bgr, px_mm, mask & ~metal, clear)
     vias = [(x + X0, y + Y0, r, k) for x, y, r, k in vias if x0 <= x + X0 < x1 and y0 <= y + Y0 < y1]
     return x0, y0, metal[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0], vias
@@ -822,6 +880,8 @@ def pad_list(pad_lab, n, px_mm):
             continue
         if max(w, h) > PAD_MAX_ASPECT * min(w, h) and min(w, h) < 0.35 * px_mm:
             continue                                     # a silkscreen line
+        if len(xs) < PAD_MIN_FILL * w * h:
+            continue                                     # a letter: pads fill their outline
         out.append(dict(id=j, x=float(cx), y=float(cy), w=float(w), h=float(h), angle=float(a), area=int(len(xs))))
     return out
 
@@ -833,8 +893,10 @@ def body_mask(parts_json, region, shape, px_mm_full=PX_MM_FULL, shrink_mm=0.15):
     parts = json.load(open(parts_json))['parts']
     for p in parts:
         w, h = p.get('w_mm') or 0, p.get('h_mm') or 0
-        if w <= 2 * shrink_mm or h <= 2 * shrink_mm:
-            continue
+        if w <= 2 * shrink_mm or h <= 2 * shrink_mm or max(w, h) > BODY_MAX_MM:
+            continue                                   # the card-edge connector is not a body
+        if p.get('populated') is False:
+            continue                                   # an empty footprint: its copper shows
         c = ((p['x_mm'] * px_mm_full - 0.5) / 2 - region[0], (p['y_mm'] * px_mm_full - 0.5) / 2 - region[1])
         sz = ((w - 2 * shrink_mm) * px_mm_full / 2, (h - 2 * shrink_mm) * px_mm_full / 2)
         box = cv2.boxPoints((c, sz, p.get('angle_deg') or 0)).astype(np.int32)
@@ -926,17 +988,32 @@ def run(path, out_dir, side, region_full=None, workers=8, px_mm_full=PX_MM_FULL,
         segs = [sg for sg, a, b in zip(segs, ok1, ok2) if a and b]
         widths = [w for w, a, b in zip(widths, ok1, ok2) if a and b]
         vias = [v for v, o in zip(vias, okv) if o]
+    if parts:                                   # part tops: markings, dimples, edges
+        body = body_mask(parts, region, metal.shape, px_mm_full)
+        H_, W_ = body.shape
+        inb = [body[min(H_ - 1, max(0, int(round((sg[1] + sg[3]) / 2)))), min(W_ - 1, max(0, int(round((sg[0] + sg[2]) / 2))))]
+               for sg in segs]
+        okv = [not body[min(H_ - 1, v[1]), min(W_ - 1, v[0])] for v in vias]
+        log(f"on part bodies: {sum(inb)} segments, {len(vias) - sum(okv)} vias")
+        segs = [sg for sg, b in zip(segs, inb) if not b]
+        widths = [w for w, b in zip(widths, inb) if not b]
+        vias = [v for v, o in zip(vias, okv) if o]
+        del body
     keep = uncross(segs, CROSS_END_MM * px_mm)
     log(f"segments crossing others dropped: {len(segs) - len(keep)}")
     segs, widths = [segs[i] for i in keep], [widths[i] for i in keep]
     drop = set(bridges(segs, px_mm))
     segs, widths = [sg for i, sg in enumerate(segs) if i not in drop], [w for i, w in enumerate(widths) if i not in drop]
     log(f"segments bridging two others dropped: {len(drop)}")
+    n0 = len(segs)
+    segs, widths = merge_flanks(segs, widths, px_mm)
+    log(f"flank pairs merged into one trace: {n0 - len(segs)}")
     bright = np.zeros(metal.shape, bool)
     for y in range(0, bright.shape[0], TILE):
         for x in range(0, bright.shape[1], TILE):
-            bright[y:y + TILE, x:x + TILE] = surface(IMG[region[1] + y:region[1] + y + TILE,
-                                                         region[0] + x:region[0] + x + TILE], px_mm)[3]
+            h_, w_ = bright[y:y + TILE, x:x + TILE].shape
+            bright[y:y + h_, x:x + w_] = surface(IMG[region[1] + y:region[1] + y + h_,
+                                                     region[0] + x:region[0] + x + w_], px_mm)[3]
     pairs = join_across(segs, bright, px_mm)
     n_silk = len(pairs)
     pairs += [pq for pq in join_across(segs, None, px_mm, GAP_MM) if pq not in set(pairs)]
