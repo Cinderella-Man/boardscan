@@ -23,6 +23,12 @@ Touchable:
 Not touchable: pads under parts (BGA balls, the exposed pad of a QFN or DFN, chokes'
 terminals, the bottoms of cans) and tented vias.
 
+Reach: a probe on the Z axis comes down next to the parts. With find_parts.py's boxes (and
+heights where measured, typical ones by package otherwise) and the back's overlap heights, each
+point gets the tallest thing under the probe's holder and under its barrel, a safe travel
+height, and whether a straight-down touch is possible (holder size, probe length, barrel and
+margin are parameters). Points the probe can't reach don't count as touchable.
+
 Fiducials: holes that show in both scans and are easy to measure with the camera, to map
 each side's scan millimetres to machine XY when the card is back on the bed.
 
@@ -191,9 +197,14 @@ def draw(small, f, pts, fid, side, M, path, width=2400):
     col = {"pad": (0, 255, 0), "empty_pad": (255, 255, 0), "joint": (0, 255, 255), "via": (255, 120, 0),
            "test_dot": (255, 0, 255), "finger": (0, 160, 255), "ring": (0, 200, 255), "mounting_ring": (0, 0, 255)}
     for p in pts:
-        if p["side"] != side or not p["touchable"]:
+        if p["side"] != side:
             continue
         x, y = to_side(p["board_mm"]) * s
+        if p.get("reachable") is False:                      # the probe can't get there
+            cv2.drawMarker(view, (int(x), int(y)), (0, 0, 255), cv2.MARKER_TILTED_CROSS, 7, 1)
+            continue
+        if not p["touchable"]:
+            continue
         r = 1 if p["kind"] == "via" else 2
         cv2.circle(view, (int(x), int(y)), r, col[p["kind"]], -1)
     for i, c in enumerate(fid):
@@ -206,6 +217,104 @@ def draw(small, f, pts, fid, side, M, path, width=2400):
         cv2.putText(view, kname, (34, y0 + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, c, 1)
         y0 += 24
     cv2.imwrite(path, view, [cv2.IMWRITE_JPEG_QUALITY, 85])
+
+
+# ---------------------------------------------------------------- heights and reach
+# heights of parts with none measured, by find_parts.py's package name (mm, typical datasheet)
+DEFAULT_HEIGHT = [("Mini-Fit", 9.5), ("CP radial", 9.0), ("choke", 8.5), ("JST PH", 6.0),
+                  ("inductor 7x7", 3.5), ("inductor 5x5", 3.0), ("tantalum", 3.1), ("TO-252", 2.4),
+                  ("GPU BGA", 2.5), ("BGA", 1.2), ("SOIC", 1.75), ("crystal", 1.2), ("1210", 1.3),
+                  ("1206", 1.2), ("0805", 1.0), ("0603", 0.8), ("0402", 0.5), ("2512", 0.7),
+                  ("SOT", 1.1), ("PDFN", 1.1), ("PowerPAK", 1.1), ("QFN", 0.9), ("DFN", 0.9),
+                  ("PCIe", 0.0)]
+
+
+def part_height(p):
+    if p.get("height_mm"):
+        return float(p["height_mm"]), "measured"
+    pk = p.get("package") or ""
+    for key, h in DEFAULT_HEIGHT:
+        if key in pk:
+            return h, "default"
+    return 1.5, "default"
+
+
+class Heights:
+    """Height of whatever stands on the board, in board mm, on a grid (res mm): part boxes
+    (find_parts.py) with their measured or typical heights, and on the back also the heights
+    judged from the photo overlaps."""
+
+    def __init__(self, size_mm, res=0.1):
+        self.res = res
+        self.H = np.zeros((int(size_mm[1] / res) + 1, int(size_mm[0] / res) + 1), np.float32)
+
+    def add_box(self, corners_board, h):
+        q = np.round(np.asarray(corners_board) / self.res * 4).astype(np.int32)
+        tmp = np.zeros_like(self.H)
+        cv2.fillPoly(tmp, [q], float(h), cv2.LINE_8, 2)
+        np.maximum(self.H, tmp, out=self.H)
+
+    def add_map(self, to_board_inv, heights, q, angle_deg, size_unsq, size_sq, clean=7):
+        """heights: a map at 1/q of the unsquared scan; to_board_inv maps board mm to side mm."""
+        h, w = self.H.shape
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32) * self.res
+        pts = np.stack([xx.ravel(), yy.ravel()], 1)
+        side = to_board_inv(pts) * PX_PER_MM                       # squared px
+        t = math.radians(angle_deg)
+        W, Hh = size_unsq
+        W2, H2 = size_sq
+        dx, dy = side[:, 0] - W2 / 2, side[:, 1] - H2 / 2
+        ux = W / 2 + math.cos(t) * dx - math.sin(t) * dy           # back to the unsquared scan
+        uy = Hh / 2 + math.sin(t) * dx + math.cos(t) * dy
+        mx = (ux / q).reshape(h, w).astype(np.float32)
+        my = (uy / q).reshape(h, w).astype(np.float32)
+        # the overlap heights carry thin specks along high-contrast edges: an opening keeps
+        # only things at least `clean` px across (screws, tantalums, joints survive)
+        hm = heights.astype(np.float32)
+        if clean > 1:
+            hm = cv2.morphologyEx(hm, cv2.MORPH_OPEN, np.ones((clean, clean), np.uint8))
+        m = cv2.remap(hm, mx, my, cv2.INTER_NEAREST, borderValue=0)
+        np.maximum(self.H, m, out=self.H)
+
+    def max_within(self, radius_mm):
+        r = max(1, int(round(radius_mm / self.res)))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.dilate(self.H, k)
+
+    def at(self, grid, xy):
+        i = np.clip(np.round(np.asarray(xy)[:, 1] / self.res).astype(int), 0, grid.shape[0] - 1)
+        j = np.clip(np.round(np.asarray(xy)[:, 0] / self.res).astype(int), 0, grid.shape[1] - 1)
+        return grid[i, j]
+
+
+def box_corners(p):
+    c = np.array([p["x_mm"], p["y_mm"]])
+    w, h = p["w_mm"] / 2, p["h_mm"] / 2
+    a = math.radians(p.get("angle_deg") or 0)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    return c + np.array([[-w, -h], [w, -h], [w, h], [-w, h]]) @ R.T
+
+
+def reach(pts, heights, holder_d, probe_len, barrel_d, barrel_h, margin):
+    """Per point: the tallest thing under the holder (radius holder_d/2 + margin) and under the
+    barrel (radius barrel_d/2 + 0.2 mm); the safe travel height of the tip there (that + the
+    margin); and whether a straight-down touch is possible: the holder's underside (probe_len
+    above the board at touch) must clear the first by the margin, and nothing under the
+    barrel may be taller than barrel_h."""
+    out = {}
+    for side in ("front", "back"):
+        Hs = heights[side]
+        g_hold = Hs.max_within(holder_d / 2 + margin)
+        g_bar = Hs.max_within(barrel_d / 2 + 0.2)
+        idx = [i for i, p in enumerate(pts) if p["side"] == side and p["touchable"]]
+        if not idx:
+            continue
+        xy = np.array([pts[i]["board_mm"] for i in idx])
+        zh, zb = Hs.at(g_hold, xy), Hs.at(g_bar, xy)
+        for i, a, b in zip(idx, zh, zb):
+            ok = (a <= probe_len - margin) and (b <= barrel_h)
+            out[i] = (float(a), float(b), round(float(a) + margin, 2), bool(ok))
+    return out
 
 
 def choose_touches(pts):
@@ -238,6 +347,20 @@ def main():
     p.add_argument("board"); p.add_argument("sides"); p.add_argument("check"); p.add_argument("out_dir")
     p.add_argument("--front-small"); p.add_argument("--back-small")
     p.add_argument("--origin", default="30,30")
+    p.add_argument("--parts", nargs=2, metavar=("FRONT", "BACK"),
+                   help="find_parts.py's parts_front.json and parts_back.json (boxes, heights)")
+    p.add_argument("--heights-back", help="heights judged from the back's photo overlaps (mm, a "
+                   "map at 1/4 of the unsquared back scan); with --back-square ANGLE W H W2 H2")
+    p.add_argument("--back-square", nargs=5, type=float, metavar=("ANGLE", "W", "H", "W2", "H2"),
+                   default=(1.204, 52329, 30543, 52961, 31637),
+                   help="square.py's turn of the back: angle, unsquared and squared size")
+    p.add_argument("--holder-diameter", type=float, default=8.0, help="probe holder, mm (8)")
+    p.add_argument("--probe-length", type=float, default=10.0,
+                   help="probe length below the holder at touch, mm (10)")
+    p.add_argument("--barrel-diameter", type=float, default=1.0, help="probe barrel, mm (1.0)")
+    p.add_argument("--barrel-height", type=float, default=1.5,
+                   help="tallest thing allowed under the barrel next to the target, mm (1.5)")
+    p.add_argument("--margin", type=float, default=1.0, help="clearance, mm (1.0)")
     p.add_argument("--seconds-per-touch", type=float, default=3.0)
     p.add_argument("--seconds-per-look", type=float, default=2.0,
                    help="camera look-and-correct before touching a small target (a via's hole)")
@@ -249,6 +372,48 @@ def main():
     board, pts = collect_points(args.board, sides, check, origin)
     M = np.array(sides["back_to_front"]["matrix"], float)
     T, L = args.seconds_per_touch, args.seconds_per_look
+    reach_table, heights = None, None
+    if args.parts:
+        size = np.array([q["board_mm"] for q in pts]).max(0) + 10
+        heights = {"front": Heights(size), "back": Heights(size)}
+        Li = np.linalg.inv(M[:, :2])
+        sources = Counter()
+        for side, path in zip(("front", "back"), args.parts):
+            for q in json.load(open(path))["parts"]:
+                if not all(k in q for k in ("x_mm", "y_mm", "w_mm", "h_mm")):
+                    continue
+                h, how = part_height(q)
+                sources[(side, how)] += 1
+                c = box_corners(q)
+                heights[side].add_box(c if side == "front" else c @ M[:, :2].T + M[:, 2], h)
+        if args.heights_back:
+            a, W, H_, W2, H2 = args.back_square
+            heights["back"].add_map(lambda b: (b - M[:, 2]) @ Li.T, np.load(args.heights_back), 4,
+                                    a, (W, H_), (W2, H2))
+        r = reach(pts, heights, args.holder_diameter, args.probe_length, args.barrel_diameter,
+                  args.barrel_height, args.margin)
+        for i, (zh, zb, safe, ok) in r.items():
+            pts[i].update(tallest_under_holder_mm=round(zh, 2), tallest_under_barrel_mm=round(zb, 2),
+                          safe_travel_mm=safe, reachable=ok)
+        reach_table = []
+        for hd in (6.0, 8.0, 12.0):
+            for pl in (6.0, 8.0, 10.0, 12.0, 15.0):
+                rr = reach(pts, heights, hd, pl, args.barrel_diameter, args.barrel_height, args.margin)
+                blocked = [i for i, v in rr.items() if not v[3]]
+                ok_nets = {net_key(pts[i]) for i, v in rr.items() if v[3]}
+                lost = {net_key(pts[i]) for i in blocked} - ok_nets
+                reach_table.append({"holder_diameter_mm": hd, "probe_length_mm": pl,
+                                    "points_blocked": len(blocked),
+                                    "by_side": {sd: sum(1 for i in blocked if pts[i]["side"] == sd)
+                                                for sd in ("front", "back")},
+                                    "partial_nets_lost": len(lost)})
+        print("heights from:", dict(sources), flush=True)
+        # from here on, a point is touchable only if the probe can reach it
+        for q in pts:
+            if q["touchable"] and q.get("reachable") is False:
+                q["touchable"] = False
+                q["why_not"] = (f"probe can't reach (tallest {q['tallest_under_holder_mm']} mm under "
+                                f"the holder, {q['tallest_under_barrel_mm']} mm under the barrel)")
     touch = [q for q in pts if q["touchable"]]
     counts = {s: dict(Counter(q["kind"] for q in touch if q["side"] == s)) for s in ("front", "back")}
     not_touchable = dict(Counter(q["why_not"].split(" (")[0] for q in pts if not q["touchable"]))
@@ -330,6 +495,11 @@ def main():
             "leaves_out": "nothing in principle, but at this scale it only works region by region, "
                           "after plan (a) has labelled everything that reaches a finger or a rail"},
         "order_of_work": order,
+        "probe": {"holder_diameter_mm": args.holder_diameter, "probe_length_mm": args.probe_length,
+                  "barrel_diameter_mm": args.barrel_diameter, "barrel_height_mm": args.barrel_height,
+                  "margin_mm": args.margin, "reach_table": reach_table,
+                  "safe_travel_mm_overall": round(float(max(h.H.max() for h in heights.values())) +
+                                                  args.margin, 2) if heights else None},
         "seconds_per_touch": T, "seconds_per_look": L,
     }
     with open(os.path.join(args.out_dir, "probe_points.json"), "w") as fh:
@@ -337,7 +507,7 @@ def main():
     with open(os.path.join(args.out_dir, "probe_plan.json"), "w") as fh:
         json.dump(plan, fh, indent=1)
     print(json.dumps({k: plan[k] for k in ("points", "partial_nets")}, indent=1))
-    print(json.dumps({k: plan[k] for k in ("plan_a_socket_and_mux", "plan_a_parts_only", "plan_b_pad_to_pad")}, indent=1))
+    print(json.dumps({k: plan[k] for k in ("plan_a_socket_and_mux", "plan_a_parts_only", "probe")}, indent=1))
     for side, path in (("front", args.front_small), ("back", args.back_small)):
         if path:
             small = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)

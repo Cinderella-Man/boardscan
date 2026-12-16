@@ -12,13 +12,18 @@ hardware is involved; this is the plan and its data.
 
 ```bash
 python3 tools/probe_plan.py card.kicad_pcb sides.json check/board_check.json probe/ \
-        --front-small front_1_8.jpg --back-small back_1_8.jpg [--seconds-per-touch 3]
+        --front-small front_1_8.jpg --back-small back_1_8.jpg \
+        --parts parts_front.json parts_back.json --heights-back heights_back.npy \
+        [--holder-diameter 8 --probe-length 10 --barrel-diameter 1 --barrel-height 1.5 --margin 1] \
+        [--seconds-per-touch 3 --seconds-per-look 2]
 ```
 
 Inputs:
 - the board from `board2kicad.py`;
 - `sides.json` from `register_sides.py`, for the vias' open holes, test dots and fiducials;
-- `board_check.json` from `board_check.py`, for which pads show bare metal.
+- `board_check.json` from `board_check.py`, for which pads show bare metal;
+- optionally, `find_parts.py`'s parts (boxes, and heights where measured) and the back's heights
+  judged from the photo overlaps, for where the probe can reach.
 
 Outputs:
 - `probe_points.json`: every point, touchable or not and why, with side, board mm, part and
@@ -43,22 +48,76 @@ from:
 Not touchable: BGA balls, chokes' terminals, the exposed pads of QFN and DFN parts, the
 bottoms of cans, and pads whose middle shows no bare metal.
 
+Bare metal on its own isn't enough: the probe also has to get there (next section). With the
+default probe, the touchable points are:
+
 | side | pads | empty pads | joints | vias | test dots | rings | mounting rings | fingers |
 |---|---|---|---|---|---|---|---|---|
-| front | 657 | 800 | — | 2,709 | 8 | 13 | 18 | 82 |
-| back | 1,152 | 278 | 29 | 4,903 | 3 | 4 | 19 | 82 |
+| front | 618 | 793 | — | 2,595 | 8 | 11 | 18 | 82 |
+| back | 974 | 239 | 24 | 4,612 | 3 | 1 | 7 | 73 |
 
-10,757 of 11,977 points are touchable. Of the rest, 1,094 are under a part (mostly the six
-fitted memory BGAs), 35 are exposed pads under a body, and 91 show no bare metal. The two
-empty memory footprints (M1, M2) give 340 tinned BGA lands on the front.
+10,058 of 11,977 points are touchable. Of the rest:
+- 1,094 are under a part, mostly the six fitted memory BGAs;
+- 699 are out of the probe's reach;
+- 35 are exposed pads under a body;
+- 91 show no bare metal.
+
+The two empty memory footprints (M1, M2) give 340 tinned BGA lands on the front.
+
+## Where the probe can reach
+
+The camera never comes near the board, but a probe on the Z axis does. It touches the board,
+and its holder and barrel come down next to the parts. The front has 9.5 mm (the power
+connector J10), 9 mm (the radial capacitors) and 8.5 mm (the chokes).
+
+**Heights.** For each side, a map of how tall things stand, in board mm on a 0.1 mm grid:
+- Every part's box from `find_parts.py`, at its measured height. On the front these come from
+  the camera's height map: 36 tall parts, 8.5–9 mm. Other parts get a typical height for
+  their package: 0.5 mm for 0402 up to 9.5 mm for the Mini-Fit connector.
+- On the back, also the heights judged from the photo overlaps (screws, tantalums, solder
+  domes). An opening first removes the thin specks that estimate leaves along high-contrast
+  edges.
+
+**The probe**, all parameters:
+- a cylindrical holder (`--holder-diameter`, 8 mm);
+- the probe sticking out below it at touch (`--probe-length`, 10 mm);
+- a barrel (`--barrel-diameter`, 1 mm) whose tip can reach past things up to
+  `--barrel-height` (1.5 mm) right beside the target;
+- a clearance `--margin` (1 mm).
+
+For each point:
+- `tallest_under_holder_mm`: the tallest thing within the holder's radius plus the margin;
+- `safe_travel_mm` = that plus the margin. This is the height the tip must keep while moving
+  in over this point. The median is 4.2 mm, 90 % are under 6 mm, and the worst is 10 mm.
+  For moves across the board, 10.5 mm clears everything;
+- `tallest_under_barrel_mm`, the same within the barrel's radius + 0.2 mm;
+- `reachable`: the holder's underside (probe length above the board) clears the tallest thing
+  under it by the margin, **and** nothing under the barrel is taller than the barrel height.
+
+With the defaults, 699 points can't be reached: 162 on the front, 537 on the back. On the
+front they sit next to the tall capacitors, along the GPU package's edge, and on the legs of
+an SOIC (its 1.75 mm body is under the barrel). On the back they are mostly the copper rings
+under the GPU's screw heads, and pads and vias right next to tantalums, solder domes and the
+dense capacitors under the GPU, where the overlap heights are noisiest.
+
+Probe and holder sizes (points blocked, and partial nets that lose their last touchable point):
+
+| holder | probe 6 mm | 8 mm | 10 mm | 12 mm | 15 mm |
+|---|---|---|---|---|---|
+| 6 mm | 944 / 507 | 928 / 499 | 693 / 364 | 676 / 361 | 676 / 361 |
+| 8 mm | 1,023 / 556 | 1,001 / 544 | 699 / 368 | 676 / 361 | 676 / 361 |
+| 12 mm | 1,261 / 674 | 1,217 / 654 | 711 / 376 | 676 / 361 | 676 / 361 |
+
+From 10 mm of probe below the holder, the holder no longer matters. The 676 left are the
+barrel rule: these points need a thinner barrel or an angled approach.
 
 ![Touchable points, front (component side)](img/probing_points_front.jpg)
 
 ![Touchable points, back (solder side, as photographed)](img/probing_points_back.jpg)
 
 **Partial nets.** The board has 8,759 partial nets. Each is a group of points already joined
-by traced copper, or a single pad or via: only 752 have a name. 7,633 of them have at least
-one touchable point. A net needs to be touched only once: every point of a partial net is
+by traced copper, or a single pad or via: only 752 have a name. 7,265 of them have at least
+one point the probe can touch. A net needs to be touched only once: every point of a partial net is
 already known to be connected. So one point is picked per partial net: pads before rings,
 rings before vias, the biggest target, and the front on a tie.
 
@@ -97,17 +156,17 @@ moving probe touches one point of each partial net. At each touch the meter scan
 fixed leads (well under a second electronically), so one touch tells which finger or rail
 that net reaches.
 
-- All partial nets, vias included: **7,467 touches** (3,030 front, 4,437 back). 4,639 of them
-  are vias with a look first, so 3 s per touch + 2 s per look comes to **8.8 hours**.
-- Parts only (pads, joints, test dots; no vias): **2,828 touches, 2.4 hours**. That is what a
+- All partial nets, vias included: **7,108 touches** (3,001 front, 4,107 back). 4,539 of them
+  are vias with a look first, so 3 s per touch + 2 s per look comes to **8.5 hours**.
+- Parts only (pads, joints, test dots; no vias): **2,569 touches, 2.1 hours**. That is what a
   netlist of the parts needs.
 - What it leaves out: nets that reach neither a finger nor a clipped rail, such as gate
   drives, feedback and sense nets, and signals that end in the GPU's or the memories' balls.
   They read open on every channel. They then need pad-to-pad, but only among themselves.
 
 **(b) Pad to pad.** One probe and one clip. Clip one unlabelled partial net, touch every other
-one, merge what connects, repeat. With 7,633 partial nets and nothing merging, the worst case
-is 29 million touches (24,000 hours). Each merge saves a sweep, but at board scale this only
+one, merge what connects, repeat. With 7,265 reachable partial nets and nothing merging, the
+worst case is 26 million touches (21,989 hours). Each merge saves a sweep, but at board scale this only
 works region by region, after (a) has labelled everything that reaches a finger or a rail.
 In principle it leaves nothing out.
 
@@ -122,22 +181,24 @@ For a meter on a populated board:
 
 1. **The power stage**: controller, drivers, MOSFETs, chokes and bulk capacitors, front left,
    board x 35–82 mm plus the top left corner. This turns the inferred +12V, GND, VCORE and
-   switch-node nets into measured ones. 1,817 partial nets; **1,812 touches (930 vias), about
-   2 hours**, or 882 touches (0.7 h) for the parts only.
+   switch-node nets into measured ones. 1,737 partial nets; **1,732 touches (915 vias), about
+   2 hours**, or 817 touches (0.7 h) for the parts only.
 2. **The PCIe lanes**: the fingers, their AC-coupling capacitors, and the vias toward the GPU,
    board y 100–120 mm. The fingers are fixed leads, so each capacitor pad and via touched
-   names its lane. 493 partial nets; **330 touches, 0.4 h** (87 for the parts only).
-3. **The display connectors**: the left edge, board x 0–35, y 50–120 mm. 537 partial nets;
-   **535 touches, 0.6 h** (214 for the parts only). Most of these end in the GPU's balls, so
+   names its lane. 477 partial nets; **323 touches, 0.4 h** (81 for the parts only).
+3. **The display connectors**: the left edge, board x 0–35, y 50–120 mm. 516 partial nets;
+   **515 touches, 0.6 h** (198 for the parts only). Most of these end in the GPU's balls, so
    expect many to read open in (a) and to be joined pad-to-pad within this region.
 
 ## Limits and next steps
 
-- The probe must not hit tall parts. The front has the 9.5 mm power connector, 9 mm
-  capacitors and 8.5 mm chokes. Before running, every point should get a safe approach height
-  from the scans' height maps (front map, back heights from the photo overlaps), and points
-  within a probe body's width of a tall part should be dropped or approached at an angle. Not
-  done yet.
+- The heights are coarse:
+  - On the front, only 36 parts have measured heights; the rest use typical heights for
+    their package.
+  - The back's overlap heights are noisy in dense areas.
+  - Keep the margin, and check the first touches in each region by eye.
+- Moves between points need the tallest thing along the path, not only at the two ends; the
+  simplest safe rule is to travel at 10.5 mm.
 - "Touchable" is judged from the scan. A pad with a thin layer of flux, or a via that was
   plugged after plating, may still not make contact. The meter will show those as opens.
 - The vias are counted as found by `find_holes.py`: about 0.95 precision and 0.9 recall
