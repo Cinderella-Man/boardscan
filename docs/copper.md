@@ -103,6 +103,11 @@ between the ridges plus 0.02 mm as its width. 1139 pairs on the front, 479 on th
 0.6 mm apart and silkscreen in the gap, are one trace that passes under the silkscreen. They are
 joined, and so are such pieces up to 0.35 mm apart with any gap (dust, a faint stretch).
 
+**Bends.** The two halves of a 45° bend often stop short of the corner, or one overshoots it.
+Two free ends at different angles whose lines meet within 0.12 mm of both (0.6 mm when the way
+to the corner is under silkscreen) get the missing corner pieces, if each is the other's best
+match. They are joined directly, since a tight corner puts three ends in one spot.
+
 **Pads.** A pad is a bright blob (L > 42, chroma < 16), at least 0.15 mm wide (after an opening
 of that size) and 0.03 mm² in area. It is at most 8 mm long, not a thin line (aspect over 7 and
 narrower than 0.35 mm), and it fills at least 60 % of its rectangle (a round pad fills 79 %;
@@ -168,14 +173,17 @@ With `--tall`, `--outline` and `--parts` (session B's part bodies, empty footpri
 
 | | front (component side) | back |
 |---|---|---|
-| tracks | 4594 segments, 8.0 m | 3760 segments, 4.9 m |
+| tracks | 7004 segments, 8.4 m | 6500 segments, 5.5 m |
 | pads | 2853 | 2536 |
-| vias | 1960 | 3580 |
-| groups | 6294, largest 21 items | 7086, largest 33 items |
-| groups with 2 or more pads and vias | 230 | 268 |
-| track ends: at a pad / at a via / open | 316 / 128 / 4277 | 321 / 319 / 3328 |
+| vias | 1961 | 3581 |
+| groups | 6239, largest 27 items | 7140, largest 41 items |
+| groups with 2 or more pads and vias | 236 | 279 |
+| track ends: at a pad / at a via / open | 299 / 139 / 3902 | 306 / 375 / 3318 |
 | pads with vias within 0.3 mm | 533 | 419 |
-| width p10 / p50 / p90 | 0.032 / 0.048 / 0.135 mm | 0.024 / 0.040 / 0.071 mm |
+| width p10 / p50 / p90 | 0.024 / 0.048 / 0.131 mm | 0.024 / 0.040 / 0.068 mm |
+
+Segments include the short pieces that complete bends (1289 bends on the front, 1732 on the
+back) and that bridge silkscreen.
 
 Part bodies take about 5400 segments and 300 vias off the front: markings on the memory chips and
 MOSFETs, almost all of them in groups that were already dropped as lonely. The back's height map
@@ -198,14 +206,27 @@ segments that lie on no trace.
 | F1 | front, 8 PCIe lanes leaving the GPU with 45° bends, plus a bus beside them | 11 | 9 | 1 | 1 | 0 |
 | F2 | front, power stage: a trace from the 0402 pair beside MQ1 to L4 | 1 | 1 | 0 | 0 | 0 |
 | F3 | front, memory fan-out right of the GPU (traces about 0.1 mm wide, both edges visible) | 7 | 7 | 0 | 0 | 0 |
+| F4 | front, an array of 0402s with silkscreen boxes, left edge | 2 | 0 | 0 | 2 | 0 |
+| F6 | front, two PCIe pairs near the fingers | 4 | 4 | 0 | 0 | 0 |
 | B1 | back, PCIe lanes above the AC-coupling caps | 5 | 4 | 1 | 0 | 1 (a fibre) |
 | B2 | back, a pair from the AC caps down to the fingers | 2 | 0 | 2 | 0 | 1 (a pour's edge) |
 | B3 | back, a via field (no traces) | 0 | - | - | - | 0 |
-| **total** | | **26** | **21 (81 %)** | **4 (15 %)** | **1 (4 %)** | **2 of 62 segments** |
+| B4 | back, plain mask (no traces) | 0 | - | - | - | 0 |
+| **total, signal traces** | | **32** | **25 (78 %)** | **4 (13 %)** | **3 (9 %)** | **2 things, out of 94 segments** |
 
-What is lost: short stretches next to the AC caps (B2, where the traces run between silkscreen
-boxes), the middle of a lane where a fibre lies across it (B1), and one faint trace at the edge
-of a bus (F1). An earlier count of the same crops found 58 % because the checking script drew
+Wide copper is a different story. Three more crops have power traces 0.2-0.6 mm wide and pour
+edges (F5 front, beside an IC in the top left; B5 and B6 back, the VRM side). There each edge is a
+single ridge, the tool draws it as a thin track, and a wide trace is at best two thin tracks on
+its edges:
+- F5: 5 wide traces; 1 partly found (one edge), 4 missed.
+- B5 and B6: 7 edges of wide copper; 5 come out as thin tracks.
+
+What is lost:
+- short stretches next to the AC caps (B2, where the traces run between silkscreen boxes);
+- the middle of a lane where a fibre lies across it (B1);
+- a faint trace at the edge of a bus (F1);
+- everything in areas packed with pads and silkscreen (F4). There, nothing is far enough from
+  bright print to be searched. An earlier count of the same crops found 58 % because the checking script drew
 only segments with an end inside the crop, so long segments passing through were missed by
 the counter, not by the tool.
 
@@ -216,12 +237,14 @@ Vias, in the same crops plus two via fields:
 | crop | vias seen | found | false |
 |---|---|---|---|
 | front, two via rows under the MOSFETs beside L4 | 20 | 8 | 1 |
+| F4 (0402 array) | 4 | 0 | 0 |
+| F5 (beside an IC) | 3 | 2 | 0 |
 | back, via field above the PCIe caps | 34 | 26 | 2 |
 | B3 | 4 | 3 | 0 |
 | B1 | 2 | 1 | 0 |
 | F2 | 1 | 0 | 0 |
 | F1 | 0 | 0 | 1 (on a silkscreen line) |
-| **total** | **61** | **38 (62 %)** | **4 (10 % of found)** |
+| **total** | **68** | **40 (59 %)** | **4 (9 % of found)** |
 
 Small vias of 0.2 mm on the front, with only a faint rim, are the ones most often missed.
 
@@ -243,8 +266,7 @@ Small vias of 0.2 mm on the front, with only a faint rim, are the ones most ofte
 
 ### Vias on both sides
 
-Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS), out of
-1960 front and 3580 back vias. To estimate chance matches, the back vias were shifted by
+Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). To estimate chance matches, the back vias were shifted by
 off-grid amounts (0.33-1.37 mm, in random directions). Via fields sit on a grid of about 0.7 mm,
 so shifts of whole grid steps line them up again and overstate chance.
 
@@ -256,7 +278,7 @@ so shifts of whole grid steps line them up again and overstate chance.
 
 So about 650 vias are seen on both sides, and the pairs within 0.1 mm are almost all real
 (median distance 0.085 mm, 90 % within 0.16 mm). `match` pairs one to one within 0.25 mm: 733
-pairs.
+pairs, out of 1961 front and 3581 back vias.
 
 ## Limits
 
@@ -266,8 +288,11 @@ pairs.
 - **Nothing under parts.** A trace that goes under a part ends there (an `open` end).
 - **Part tops.** Without part bodies (`--parts`), markings on MOSFETs and ICs give short tracks
   and false vias. Tall parts are skipped with `--tall`.
-- **Partial nets.** A trace is split wherever it is lost for more than 0.35 mm, or crosses
-  silkscreen at an angle. Most track ends are `open`.
+- **Partial nets.** A trace is split wherever it is lost for more than 0.35 mm, or turns under
+  silkscreen with the corner more than 0.6 mm inside the print (the PCIe lanes at the vertical
+  silkscreen line beside the GPU). Most track ends are `open`.
+- **Dense print.** Nothing within about 0.07 mm of bright print or pads is searched, so arrays of
+  small parts with silkscreen boxes come out empty.
 - **Wide traces** (power traces of 0.3 mm and more) show as their two edges, too far apart to be
   merged, so they come out as two parallel thin tracks.
 - **Width.** For a trace whose two edges show, it is their distance plus 0.02 mm (0.08-0.15 mm).
