@@ -7,8 +7,14 @@ squared full-size scan divided by the scale (252.2 px per mm on the sample card,
 fingers), x right, y down. The back is not mirrored here: a back-side scan is treated as a top
 view of the back, and whoever builds the board mirrors the footprint when it goes on B.Cu.
 
-Status: first full version, made in one night on the sample card (an NVIDIA P106-090 mining
-card). Numbers below are from that card.
+Made in one night on the sample card (an NVIDIA P106-090 mining card); numbers are from that
+card. **Headline:** front 316 fitted parts and 222 empty footprints, back 545 fitted and 239
+empty, every fitted part with a KiCad footprint (library, or generated for the GDDR5 memory and
+the power header; the GPU and the chokes are outlines). On six random crops never used in
+training, 87 % of the fitted chips are found and 90 % of what is found is right; all 62 parts
+with a pin-1 mark have pin 1 on the right pad; the OCR reads 90-95 % of the printed designators
+right, and 203 parts carry one. The GPU power stage (15 MOSFETs, 5 chokes, 10 cans, the uP9511S
+controller and the chips around them) was checked part by part.
 
 ![Front, GPU power stage: MOSFETs, chokes, capacitors and the controller as footprints, chips in
 green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_stage.jpg)
@@ -17,12 +23,13 @@ green, empty footprints in yellow, pads in blue, pin 1 in red](img/parts_power_s
 
 | What | How | On the sample card |
 |---|---|---|
-| Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger); text inside a fitted part's outline is its marking. Designators read by eye on hand-placed parts win over the OCR. | front 121, back 154 labels; ~95 % read right (hand-checked front sheet) |
+| Designators | RapidOCR at 1/2, 1/4 and 1/8 of full size, each tile also turned 90 degrees; readings at one spot vote. Light print on dark mask, 1.1 to 3 mm tall (part markings are smaller, the chokes' embossed "R22" bigger); text inside a fitted part's outline is its marking. Designators read by eye on hand-placed parts win over the OCR. | front 121, back 154 labels; 95 % (front) and 90 % (back) read right, every label checked by eye |
 | Repeated big parts (power MOSFETs, chokes, GDDR5 memory, tantalums) | Template matching of one measured example at four rotations; the example's geometry (pads, pin 1) carried to every match | 15 PDFN-8 MOSFETs, 5 chokes, 6 GDDR5, 5 tantalums |
 | Round capacitors | The bright aluminium top (or a value the OCR read on it) as a seed, then the silkscreen ring around it: printed on the board, so it gives the footprint's centre, while the top of a 9 mm can is shifted up to 1.4 mm by parallax. The stripe on the top is the negative lead. | 10 of 10 |
 | One-of-a-kind ICs and connectors | Placed by eye on a gridded crop (package, rough centre, angle read from the pin-1 mark), then fitted to the solder: the footprint's pads are slid over the solder mask until most of their copper lands on solder | 21 front, 10 back |
 | Small transistors and chip resistors with a printed code | A code the OCR read (K72, 1P, 2R2, 101) sits only on a fitted part: each is tried as the packages that code can be on, fitted to the solder. The code runs along a SOT's long side, which gives its turn (the solder alone often picks a wrong one) | 21 |
-| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs and from whole bright or coloured components (rows of identical chips cut apart); a gradient-boosting classifier trained on 1472 hand-labelled rectangles says part, empty footprint or nothing | front 231, back 460 fitted |
+| Empty SOT-23 footprints | Three bare pads in the SOT-23 triangle, found on the bright mask opened by a disk wider than a silkscreen line (so digits can't pass for pads), nothing else between them | 8 front, 27 back |
+| Two-terminal chips (0402 to 2512) and empty two-pad footprints | Rectangle candidates from pairs of solder blobs, from whole bright or coloured components (rows of identical chips cut apart) and from end caps alone (for chips in tight silkscreen frames); a gradient-boosting classifier trained on 1472 hand-labelled rectangles says part, empty footprint or nothing | front 257, back 517 fitted chips |
 | PCIe edge | The library footprint fitted to the gold fingers found in the scan | 81 fingers, pitch 1.0025 mm |
 | BGA balls | Measured on the card's two empty GDDR5 footprints (bare balls): 17 rows x 10 columns, 0.8 mm; the footprint is generated from that ball map | fitted to 0.018 mm |
 
@@ -38,7 +45,10 @@ parts in two.
 is a SOT-23's. Two pads with mask between them can be an empty footprint or a part; the
 classifier learns the difference from the shape of the solder (a part's end caps are as wide as
 its body and short along it, and the body bridges the gap edge to edge). For transistors that
-didn't work well enough, so they are taken only where a marking was read.
+didn't work well enough, so they are taken only where a marking was read; three bare pads in
+the SOT-23 pattern are an empty SOT-23 footprint. The card's SOT-23 land has its rows 2.4 mm
+apart, as KiCad's `SOT-23W` (plain `SOT-23`: 1.9 mm): its pads cover more solder on 18 of 20
+fitted SOT-23s, so it is used.
 
 **Labels to parts.** Each label goes to the part whose outline is nearest and whose kind suits
 the label's prefix (C to capacitors, MQ and Q to transistors, ...), closest pairs first; where
@@ -50,11 +60,13 @@ to the next, so a netlist made from one version still points at the right parts.
 
 **Held-out crops.** Six 12 x 12 mm crops picked at random, three per side, none overlapping a
 region the classifier was trained on, every fitted chip marked by hand on a millimetre grid:
-30 fitted chips, 23 found (recall 77 %), 2 false finds (precision 92 %). Two of the six are
-full of empty footprints (nothing fitted): one false find there. The first version of the
-classifier, trained on fewer and easier regions, found 63 % at 83 % on the same crops. What
-is missed: black 0402 resistors next to each other, chips squeezed between others, and some
-tinned empty pads are still taken for parts.
+30 fitted chips, 26 found (recall 87 %), 3 false finds (precision 90 %). Two of the six are
+full of empty footprints (nothing fitted): one false find there. On the same crops the first
+classifier (fewer, easier labels) found 63 % at 83 %, and before the end-cap candidates 77 % at
+92 %: most misses had had no candidate rectangle at all, because a tight silkscreen frame
+merged with the end caps. Still missed: some black 0402 resistors side by side; still taken
+for parts: some pairs of tinned empty pads. A further labelling round aimed at those made the
+held-out numbers worse (80 % at 83 %) and was dropped.
 
 **Placement.** A second session checked every placed footprint against the scan (how much of
 each pad lands on solder). That found chips measured a size too big (the solder at their ends
@@ -64,29 +76,33 @@ each chip takes its library footprint's pads, and a small refit along the part (
 it) moves it where its pads cover clearly more solder. Pin 1 of all 62 parts that have one
 landed on the right pad (median 0.007 mm).
 
-**Designators.** About 95 % of the OCR's labels read right on a hand-checked front sheet.
-Labels whose own footprint was found pair right; a label next to an empty transistor
-footprint (not listed, see below) stays unpaired rather than land on a neighbour.
+**Designators.** Every label the OCR kept was checked by eye: front 95 % right, back 138 of
+154 (90 %; wrong: phantoms in vias and in other printing, fragments such as C9 from C902,
+misreads such as Q371 for Q37). The number of scales that read a label doesn't separate right
+from wrong (wrong ones: 7 read once, 5 twice, 1 three times; right ones: 9, 25, 103), so a
+label's `designator_source` says how many scales read it. Labels pair with parts closest first;
+a label whose own footprint wasn't found stays unpaired rather than land on a neighbour, and a
+text read twice goes to the closer part only.
 
-Counts on the sample card: front 290 fitted parts (231 0402 to 2512 chips) and 219 empty
-footprints; back 497 fitted (460 chips) and 211 empty.
+Counts on the sample card: front 316 fitted parts (257 chips from 0402 to 2512) and 222 empty
+footprints, 91 named, 33 labels unpaired; back 545 fitted (517 chips) and 239 empty, 112 named,
+37 labels unpaired.
 
-![Back: rows of 1206 capacitors cut apart, a tantalum-free corner, the uP1962S, B3103 MOSFETs and
-the empty transistor footprints on the right (not listed: no marking, no body)](img/parts_back.jpg)
+![Back, right edge: empty SOT-23 footprints (magenta, unpopulated) named from their labels, the
+B3103 MOSFETs, fitted chips in green, empty two-pad footprints in yellow](img/parts_back.jpg)
 
 ## Limits
 
-- Multi-pin footprints left empty (SOT, SO-8, connectors) are not listed: only two-pad empty
-  footprints and the empty BGA footprints are.
+- Empty footprints with more pins than a SOT-23 (SO-8, SOT-23-5/6, connectors) are not listed.
 - Pin 1 is read from a mark where there is one; where there isn't (several DFNs, SOT-23-5), the
   angle is the footprint's default and pin 1 may be wrong. Each such part says so in `how`.
 - A code-marked resistor is sometimes fitted as a smaller chip at one end of the real one.
 - J10 (the PCIe 6-pin power header) has its two rows of holes 4.3 mm apart; every Mini-Fit Jr
   2x03 footprint in KiCad 9 has 5.5 mm. Its pads are given as measured, with no library
   footprint.
-- Empty transistor footprints: finding them from their labels was tried (fit a SOT-23 to the
-  bare pads nearest the label, or look for three pads in the SOT-23 triangle) and dropped:
-  silkscreen digits and neighbours' pads passed as pads.
+- Empty SOT-23 footprints are found only where their three pads stand alone (35 of them); the
+  first attempts, seeded from the labels and using the library's narrow SOT-23 pattern, let
+  silkscreen digits and neighbours' pads pass as pads.
 - Two-terminal parts get R or C from their body colour (beige, brown, white: capacitor; black:
   resistor) unless a label says otherwise; inductors and diodes in chip packages come out as R
   or C.
@@ -118,7 +134,7 @@ Needs OpenCV, NumPy, SciPy, scikit-image, scikit-learn, RapidOCR (with onnxrunti
   written by the other side's run, or by any run on that side). The trained model is a pickle
   kept in `--model-cache` (default `--work/parts_model.pkl`): it is made on your machine and
   never committed. Cross-validated on the labels: fitted part precision 0.98, recall 0.92;
-  on crops it never saw, 92 % and 77 % (see above).
+  on crops it never saw, 90 % and 87 % (see above).
 - After that a side takes about a minute (10 cores).
 - `ids_<side>.json` in `--work` keeps part ids stable between runs.
 
