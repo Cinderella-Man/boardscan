@@ -1,0 +1,247 @@
+# Copper on the outer layers: traces, pads and vias from the scans
+
+`tools/find_copper.py` finds the copper that can be seen on one side of a scanned board and joins
+it into connected groups, the partial nets of that outer layer. It runs on the squared,
+full-size scan of one side (`square.py` output, about 4 µm per pixel) and writes a JSON file
+and an overlay picture.
+
+```
+find_copper.py scans/card/front_square.jpg out/ --side front --tall front_tall_half.npy \
+               --outline sides.json --cache
+find_copper.py scans/card/back_square.jpg out/ --side back --region 19000,24000,38000,29500
+find_copper.py match out/copper_front.json out/copper_back.json sides.json out/copper_vias_both.json
+```
+
+Options:
+- `--region X0,Y0,X1,Y1` (full-size pixels) limits the work to a part of the board.
+- `--tall` is a boolean mask of tall parts at half size; their tops are not solder mask.
+- `--parts` takes `find_parts.py`'s JSON and skips part bodies.
+- `--outline` takes `register_sides.py`'s JSON and drops tracks and vias on or beyond the board's
+  edge (within 0.3 mm of the outline), where the edge and the bed read as ridges too.
+- `--cache` keeps the detections, so the grouping can be redone in under a minute.
+- `--dots` also looks for vias as plain dark dots (see Vias).
+- `match` pairs the vias of the two sides through the registration (see Vias on both sides).
+
+A whole side takes about 4-6 minutes on 10 cores, most of it in finding vias.
+
+## What copper looks like under black solder mask
+
+The board has black solder mask and is lit by one diffuse lamp from the side. A trace is not a
+different colour from the board around it: it is a ridge in the mask, about 0.03 mm high, and
+the crest of the ridge catches the light. At full size a typical signal trace is a bright band
+10-14 pixels wide (40-55 µm). It often has a soft ramp on the lamp's side and a sharp drop on the
+other. Differential pairs (display outputs, PCIe) show as pairs of such bands 0.21-0.22 mm apart.
+
+![a PCIe pair and its AC-coupling capacitors on the back, at full size](img/copper_relief.jpg)
+
+What else is there:
+- **Vias** are small dishes in the mask, 0.2-0.4 mm across: a dark hole with a thin rim that
+  catches the light, often only on the lit side. Some sit in a wider dish, up to 0.9 mm.
+- **Pads and leads** are exposed metal: glossy, with highlights brighter than anything else and
+  dark reflections beside them.
+- **Silkscreen** is about as bright as solder, but it is an even, matt white and its strokes
+  are thin. Dirty silkscreen is uneven, though, which matters (see Pads).
+- **Copper pours** (planes) are flat under the mask, just like bare board. In the power stage,
+  where pours matter most, their boundaries run under the MOSFETs and chokes or are too faint to
+  find. No difference in tone or colour was found between mask over copper and mask over bare
+  board (measured on several areas on both sides). So **pours are not found**.
+- **Part bodies** (MOSFETs, ICs, memory) are black plastic, as dark and as colourless as the
+  mask. Their markings look like short traces, and pin-1 dimples and the loops of letters look
+  like vias.
+- The mask's lightness differs between the sides: L 3-20 on the front, up to 40 on the back.
+  The back's mask is also speckled.
+
+## How it works
+
+Everything is done at half size (about 8 µm per pixel, 126 px per mm), which still puts 5-7
+pixels across a trace's bright band. A side is decoded at half size straight from the JPEG and
+worked on in tiles of 2048 pixels with 96 pixels of overlap.
+
+**Plain mask.** It is dark (L < 48 after a 0.3 mm blur) and colourless (chroma < 15), and not
+right next to anything bright (L > 55, after a 0.05 mm opening so that dust specks don't count).
+
+**Traces.**
+1. A ridge filter for each routing angle (0, 45, 90 and 135 degrees): minus the second derivative
+   of a Gaussian across the line (sigma 0.016 mm), times a long Gaussian along it (sigma
+   0.12 mm). It runs on lightness normalised by its local contrast.
+2. The centre of a band is where the answer is at least as strong as both neighbours across it.
+   A line answers one angle far more than the others, while a speck of dust answers all of them
+   alike, so the best angle must beat the second best by a quarter.
+3. Hysteresis keeps whole lines. The levels are the filter's median plus 5 and 10 MADs, taken on
+   centre pixels of plain mask sampled over the board (front: median 0.058, MAD 0.032).
+4. Each angle is vectorised on its own. Gaps up to 0.15 mm along the line are bridged, and each
+   connected run is one piece of trace. Its offsets across the line, averaged every 0.04 mm, are
+   cut into straight segments (Douglas-Peucker, 1.5 px). Pieces shorter than 0.25 mm are dropped.
+5. **Width** is the full width at half height of the bright band across the segment, the median
+   of 7 profiles. This is the width of the crest, not of the copper (see Limits).
+
+**What is not a trace.** Each of these rules came from a false merge found on the first whole-side
+run:
+- *Beside an outline.* A line within 0.25 mm of a bright edge on one side, over 70 % of its
+  length, is the relief of a silkscreen outline or of the mask opening around a pad.
+- *Crossings.* Copper on one layer can't cross itself. A line that crosses others is an outline,
+  a seam or a part's edge. Lines crossing 4 or more others are dropped first, then 3, then 2,
+  recounted each round. Of two lines that cross only each other, the shorter goes.
+- *Bridges and edges.* A short piece whose both ends land on the bodies of other lines is a fibre
+  lying across two traces. A line that 3 or more others end on is the edge of something (the GPU
+  substrate, a seam) that the traces run up to.
+- *Via rims.* A short line (under 0.6 mm or 3.2 via radii) centred within 0.3 mm of a via is the
+  via's own rim.
+- *Lonely pieces.* A group with no pad and no via and less than 1 mm of track in total is grain,
+  a marking or a speck.
+
+**Joins across gaps.** Two pieces at the same angle, on the same line, with facing ends up to
+0.6 mm apart and silkscreen in the gap, are one trace that passes under the silkscreen. They are
+joined, and so are such pieces up to 0.35 mm apart with any gap (dust, a faint stretch).
+
+**Pads.** A pad is a bright blob (L > 42, chroma < 16), at least 0.15 mm wide (after an opening
+of that size) and 0.03 mm² in area. It is at most 8 mm long, and not a thin line (aspect over 7
+and narrower than 0.35 mm). A blob is silkscreen when 40 % or more of it is even (spread over
+3 x 3 px below 2) and less than 3 % of it is a highlight (L > 93). Pieces of one pad are fused
+with a 0.08 mm closing. The size rules matter: at first, dirty silkscreen outlines up to 40 mm
+long passed the gloss test. Every trace that ended at the silkscreen then reached one of these
+"pads", and whole buses became one net.
+
+**Vias.**
+1. The gradient Hough transform for circles (OpenCV `HOUGH_GRADIENT_ALT`, roundness 0.6, radius
+   0.065-0.25 mm) runs on locally normalised lightness. A circle is kept only on plain mask and
+   only where the rim is brighter than the inside.
+2. A via is dropped when:
+   - its inside isn't darker than the mask around it;
+   - its rim is light all round (the loop of a silkscreen 0, 6, 8 or 9);
+   - a line at least 0.6 mm long runs through it or past it (within 1.15 radii) without ending
+     there. Between two traces of a bus, the transform likes to take the two ridges for a rim.
+3. `--dots` adds a second finder for small vias that show only as dark dots: peaks of a
+   scale-normalised Laplacian of Gaussian, where the inside is at least 4 grey levels darker and
+   at most 0.6 of the ring around it, darker in every quarter, and at least 0.1 mm clear of
+   anything bright. It finds more vias (11 instead of 8 of 20 in one via row), but it also fires
+   on the dark gaps along MOSFET bodies, so it is off by default. With part bodies from
+   `--parts` it is worth trying again.
+
+**Groups** are made with union-find over segments, pads and vias:
+- *Bends.* Two segment ends within 0.05 mm are joined, but only if no third end is there. Three
+  or more ends in one spot are a false line meeting several traces. Anything longer than
+  0.05 mm reaches the next trace of a bus at 0.2 mm pitch.
+- *T-joins.* An end on another segment's body joins it, but only if that segment has no other
+  such end, the angles differ, and the joining piece is at least 0.5 mm long.
+- *Pads and vias.* A segment joins the pads and vias under its last 0.3 mm. A free end also
+  reaches 0.2 mm along its own direction into a pad or a via, because the last bit before a pad
+  hides in the margin left around bright things. A trace that only passes a via doesn't join it
+  (on one layer that would be a short). A via reached by two parallel traces running side by
+  side joins neither.
+
+## Output
+
+`copper_<side>.json`, coordinates in side millimetres (full-size pixels / 252.2, x right, y down,
+from the image's top-left corner):
+
+| key | contents |
+|---|---|
+| `tracks` | `x1_mm, y1_mm, x2_mm, y2_mm, width_mm, group`: straight segments |
+| `zones` | empty: pours are not found (see above) |
+| `ends` | `x_mm, y_mm, kind, group`: track ends that meet no other track. `kind` is `pad` or `via` when one is reached, else `open` (under a part, at a missed piece, or into a via that wasn't found) |
+| `pads` | `id, x_mm, y_mm, w_mm, h_mm, angle_deg, group`: exposed metal (minimum-area rectangle) |
+| `vias` | `id, x_mm, y_mm, d_mm, kind, group, near_pad, near_pad_mm`: `near_pad` is the nearest pad whose edge is within 1 mm |
+| `pad_vias` | `pad, x_mm, y_mm, count, vias, max_dist_mm`: the vias in or within 0.3 mm of each pad. A pad stitched to a row of vias goes down into a pour or a plane, the best hint at which pads share one |
+| `groups` | `id, tracks, pads, vias, length_mm` |
+| `region_px` | the part of the image that was searched |
+
+`copper_<side>_overlay.jpg` draws every kept group in its own colour over the scan.
+`copper_vias_both.json` lists vias seen on both sides: `front`, `back` (via ids),
+`x_board_mm`, `y_board_mm`, `dist_mm`.
+
+## Results
+
+The board is a GP106 graphics card, 200 x 111 mm.
+
+| | front (component side) | back |
+|---|---|---|
+| tracks | 6383 segments, 9.7 m | 2966 segments, 3.2 m |
+| pads | 3247 | 4021 |
+| vias | 2141 | 3037 |
+| groups | 7216, largest 21 items | 7488, largest 24 items |
+| groups with 2 or more pads and vias | 374 | 404 |
+| track ends: at a pad / at a via / open | 564 / 173 / 5679 | 467 / 186 / 2580 |
+| pads with vias within 0.3 mm | 743 | 793 |
+| crest width p10 / p50 / p90 | 0.024 / 0.040 / 0.063 mm | 0.024 / 0.040 / 0.056 mm |
+
+![front: every group in its own colour](img/copper_front.jpg)
+
+![back](img/copper_back.jpg)
+
+### Hand-checked crops
+
+Six crops of 4-4.4 x 2.8-3.2 mm were checked by eye against the scan. In each, every trace run
+was counted: *found* if at least 70 % of its visible length is covered, *partly* if 20-70 %,
+*missed* below that. *False* counts segments that lie on no trace.
+
+| crop | where | traces | found | partly | missed | false |
+|---|---|---|---|---|---|---|
+| F1 | front, 8 PCIe lanes leaving the GPU with 45° bends, plus a bus beside them | 12 | 8 | 0 | 4 | 0 |
+| F2 | front, power stage: a trace from the 0402 pair beside MQ1 to L4 | 1 | 1 | 0 | 0 | 0 |
+| F3 | front, memory fan-out right of the GPU | 11 | 5 | 3 | 3 | 0 |
+| B1 | back, PCIe lanes above the AC-coupling caps | 5 | 4 | 0 | 1 | 0 |
+| B2 | back, a pair from the AC caps down to the fingers | 2 | 0 | 2 | 0 | 0 |
+| B3 | back, a via field (no traces) | 0 | - | - | - | 0 |
+| **total** | | **31** | **18 (58 %)** | **5 (16 %)** | **8 (26 %)** | **0 of 63 segments** |
+
+The misses are faint traces at the edge of a bus (F1's upper-left corner, F3's upper right, B1's
+last trace), and short vertical stretches next to the AC caps in B2. Before the via-rim rule,
+the only false tracks were 4 short slivers on via rims (B1, B3).
+
+![check crops: scan on the left, found tracks and vias on the right (F1, F3, B1, B2)](img/copper_checks.jpg)
+
+Vias, in the same crops plus two via fields:
+
+| crop | vias seen | found | false |
+|---|---|---|---|
+| front, two via rows under the MOSFETs beside L4 | 20 | 8 | 1 |
+| back, via field above the PCIe caps | 33 | 24 | 1 |
+| B3 | 4 | 3 | 0 |
+| B1 | 2 | 1 | 0 |
+| F2 | 1 | 0 | 0 |
+| F1 | 0 | 0 | 1 (on a silkscreen line) |
+| **total** | **60** | **36 (60 %)** | **3 (8 % of found)** |
+
+Small vias of 0.2 mm on the front, with only a faint rim, are the ones most often missed.
+
+### Long traces end to end
+
+- **PCIe lanes on the front**, from the GPU's edge to the PCIe fingers, about 35 mm each.
+  - From the GPU edge to the first silkscreen line (about 11 mm, two 45° bends), each lane is one
+    group: 8 lanes gave 7 groups. The two traces of one pair are joined where they end at the
+    GPU package's edge.
+  - Beyond that, a lane splits into a new group wherever it crosses silkscreen at an angle, or
+    bends under it: the vertical line beside the GPU, and the curve around the mounting hole.
+    Only straight crossings are joined.
+- **The power-stage trace from the 0402 pair beside MQ1 to choke L4**: one group of two segments,
+  7.1 mm. It isn't joined to the 0402's pad, because the trace vanishes under the silkscreen box
+  more than 0.2 mm before the pad.
+- **PCIe lanes on the back (B1):** two of the four found lanes come out in 2-3 pieces each, broken
+  where a fibre lies across them or the ridge is faint. The other two are one piece each.
+
+### Vias on both sides
+
+Back vias are moved onto the front with the two sides' affine registration (0.088 mm RMS). 656
+are within 0.25 mm of a front via (median 0.085 mm), out of 2141 front and 3037 back vias.
+
+To estimate chance matches, the back was shifted by 0.7 mm diagonally (shifts along x or y line
+up the 1 mm via grids). That gives 128-163 matches, so about 500 of the pairs are real through
+vias.
+
+## Limits
+
+- **Pours are missing**, and with them most of the power stage's connections. Switch nodes,
+  the core supply, 12 V and ground run as pours between the MOSFETs, chokes and capacitors. The
+  best evidence of which pads share a pour is `pad_vias`: the rows of vias beside a pad.
+- **Nothing under parts.** A trace that goes under a part ends there (an `open` end).
+- **Part tops.** Without part bodies (`--parts`), markings on MOSFETs and ICs give short tracks
+  and false vias. Tall parts are skipped with `--tall`.
+- **Partial nets.** A trace is split wherever it is lost for more than 0.35 mm, or crosses
+  silkscreen at an angle. Most track ends are `open`.
+- **Wide traces** (power traces of 0.3 mm and more) show as their two edges, so they come out as
+  two parallel thin tracks.
+- **Width** is the crest's width (median 0.04 mm), not the copper's. The mask rounds the ridge;
+  signal traces here are probably about 0.1 mm wide.
+- **Seams.** The mosaic's seams near tall parts are small steps in brightness. A straight seam
+  can give a short false line, which the crossing rule usually removes.
