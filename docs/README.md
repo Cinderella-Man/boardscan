@@ -11,7 +11,7 @@ what you need and how to run a scan; these go deeper.
 
 - [kicad.md](kicad.md): from the scans to one KiCad board and a first schematic (`board2kicad.py`, `board2sch.py`), with what the copper can and can't tell, and inferred connections.
 
-- `registration.md`: registering the two sides of the board, holes and vias. *In progress (night of 2026-12-16).*
+- [registration.md](registration.md): the board outline, holes and vias on each side, and how the back maps onto the front (`register_sides.py`, `find_holes.py`).
 - [parts.md](parts.md): finding the parts on each side, their KiCad footprints and printed designators (`find_parts.py`, `footprints.py`).
 - [copper.md](copper.md): the copper seen on the two outer layers (traces, pads, vias) and how it joins into partial nets (`find_copper.py`).
 
