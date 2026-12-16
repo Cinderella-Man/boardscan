@@ -4,6 +4,19 @@
 draws that board back onto the scans and looks at what lies under each pad. It answers a
 practical question: does every footprint sit on its part, at the right size?
 
+**In brief, on the sample card:**
+- Of 1,189 parts, the median pad score is **0.92** (the share of each pad's middle on bare
+  metal).
+- There is **no board-wide placement error**: the median best shift is under 0.1 mm on both
+  sides. 42 parts look shifted, and 43 fit another pad pitch better (most of them a smaller
+  package).
+- Polarity is right on all **15 of 15** checked parts, and pad 1 lands on the read pin 1 on
+  all **62 of 62**.
+- The tracks sit on their traces (median offset **6 µm**); 847 of 8,354 show no ridge under
+  them.
+- The worst single error is **J10**'s footprint: rows 5.5 mm apart on a connector whose rows
+  are 4.2 mm apart.
+
 ```bash
 python3 tools/board_check.py card.kicad_pcb sides.json scans/card/front_square.jpg \
         scans/card/back_square.jpg check/ [--origin 30,30] [--workers 8]

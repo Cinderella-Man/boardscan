@@ -11,6 +11,19 @@ have to end up in one coordinate system, "board millimetres". Two tools do that:
   A hole found at the same place on both sides goes through the board. For vias this is the
   only view of the inner layers that a camera gets.
 
+**In brief, on the sample card:**
+- The back lands on the front to **88 µm RMS** with one affine transform (1,237 paired holes
+  and vias), and to **50 µm** with the local correction. That is leave-one-out, checked
+  independently on the PCIe fingers (47 µm).
+- Found:
+  - **front**: 18 mounting holes, 41 through-hole pads, 1,636 vias;
+  - **back**: 19 mounting holes, 47 through-hole pads, 3,794 vias.
+- **1,210 through vias** are seen at the same place on both sides; under 1 % of them are
+  matches by chance.
+- Vias on hand-checked crops: precision 0.98 / 1.00 (front / back), recall 0.95 / 0.90. On
+  random samples of all detections: 87–94 % / 97–98 % real.
+- The outline follows the edge to 5–10 µm within a photo; the scans' own seams add 50–150 µm.
+
 ![The back, mirrored and mapped onto the front, blended 50/50](img/registration_board.jpg)
 
 The back mapped onto the front and blended half and half: the outlines, the GPU's screw

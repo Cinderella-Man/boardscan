@@ -10,6 +10,18 @@ can touch on each side, with the partial net the point is already in. It picks f
 putting the card back on the bed, and counts the touches for two ways of measuring. No
 hardware is involved; this is the plan and its data.
 
+**In brief, on the sample card:**
+- **10,058 points** can be touched (pads, empty footprints, joints, test dots, rings and open
+  vias), covering **7,265 partial nets**.
+- With a PCIe socket, a multiplexer on the 164 fingers and clips on the rails, every partial
+  net is touched once: **7,108 touches, about 8.5 hours**, or **2,569 touches (2.1 h)** for
+  the parts alone. Pad-to-pad alone would take millions.
+- With an 8 mm holder and 10 mm of probe, 699 points are out of reach next to tall parts.
+- Four corner holes serve as fiducials, to about 0.06 mm. Look at a via with the camera before
+  touching it.
+- Order of work: the power stage first (1,732 touches, ~2 h), then the PCIe lanes (323), then
+  the display connectors (515).
+
 ```bash
 python3 tools/probe_plan.py card.kicad_pcb sides.json check/board_check.json probe/ \
         --front-small front_1_8.jpg --back-small back_1_8.jpg \
